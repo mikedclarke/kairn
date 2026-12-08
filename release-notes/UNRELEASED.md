@@ -16,6 +16,8 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 
 <!-- Refinements to existing workflows, reliability, performance, or UX. -->
 
+- `kairn append` and `kairn section --create` start a week, month, quarter or year note that does not exist yet.
+
 ## Fixed
 
 <!-- Bugs that no longer happen. -->
