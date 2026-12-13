@@ -170,7 +170,87 @@ pub fn reminder_draft(
     let (title, time) = label_and_time(&spans);
     let due_date = due_token(&spans).or(note_day);
     let due_time = due_date.and(time.map(|(start, _)| start));
+    let (range, block, notes) = block_with_notes(text, line_start);
 
+    Some(ReminderDraft {
+        title: or_untitled(title),
+        due_date,
+        due_time,
+        notes,
+        block,
+        block_range: range,
+    })
+}
+
+/// How long an event made from a line with only a start time lasts.
+pub const DEFAULT_EVENT_MINUTES: i64 = 30;
+
+/// What a calendar event made from a timed note line says, and the part of
+/// the note that goes with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventDraft {
+    /// The line text without its marker, time token, `>date` and
+    /// `@done(...)`-style bookkeeping.
+    pub title: String,
+    pub start: NaiveDateTime,
+    /// The line's end time; [`DEFAULT_EVENT_MINUTES`] after the start when
+    /// the line gives none; on the next day when the range crosses midnight.
+    pub end: NaiveDateTime,
+    /// The lines indented under the line, dedented; empty when none.
+    pub notes: String,
+    /// The line and the lines indented under it, exactly as in the note.
+    pub block: String,
+    /// Where `block` started when the draft was made.
+    pub block_range: Range<usize>,
+}
+
+/// The event to make from line `line_idx` of `text`, or `None` unless that
+/// line is an open task, a bullet or plain text carrying a time (`14:00`,
+/// `14:00-15:30`, `2:30pm`) and has a day: its `>date`, else `note_day` (the
+/// daily note's date). Done, cancelled and moved tasks, headings and quotes
+/// cannot be sent.
+pub fn event_draft(text: &str, line_idx: usize, note_day: Option<NaiveDate>) -> Option<EventDraft> {
+    let line_start = line_offset(text, line_idx)?;
+    let line = text[line_start..].lines().next().unwrap_or("");
+    let spans = match parse_line(line) {
+        Line::Task {
+            state: TaskState::Open,
+            spans,
+        } => spans,
+        Line::Bullet { spans } | Line::Text { spans } => spans,
+        _ => return None,
+    };
+    let (title, time) = label_and_time(&spans);
+    let (start_time, end_time) = time?;
+    let day = due_token(&spans).or(note_day)?;
+    let start = day.and_time(start_time);
+    let end = match end_time {
+        Some(end) if end > start_time => day.and_time(end),
+        Some(end) => day.succ_opt()?.and_time(end),
+        None => start + chrono::Duration::minutes(DEFAULT_EVENT_MINUTES),
+    };
+    let (range, block, notes) = block_with_notes(text, line_start);
+    Some(EventDraft {
+        title: or_untitled(title),
+        start,
+        end,
+        notes,
+        block,
+        block_range: range,
+    })
+}
+
+fn or_untitled(title: String) -> String {
+    if title.is_empty() {
+        "Untitled".to_string()
+    } else {
+        title
+    }
+}
+
+/// The block starting at `line_start` (the line plus the lines indented
+/// under it), its text, and those indented lines dedented for a notes field.
+fn block_with_notes(text: &str, line_start: usize) -> (Range<usize>, String, String) {
     let range = block_range(text, line_start);
     let block = text[range.clone()].to_string();
     let children: Vec<&str> = block.lines().skip(1).collect();
@@ -187,19 +267,7 @@ pub fn reminder_draft(
         .join("\n")
         .trim_matches('\n')
         .to_string();
-
-    Some(ReminderDraft {
-        title: if title.is_empty() {
-            "Untitled".to_string()
-        } else {
-            title
-        },
-        due_date,
-        due_time,
-        notes,
-        block,
-        block_range: range,
-    })
+    (range, block, notes)
 }
 
 /// `text` with the draft's block removed, along with the line break that
@@ -208,24 +276,29 @@ pub fn reminder_draft(
 /// the note if it occurs exactly once there (the note moved under it);
 /// `None` when it cannot be found unambiguously, so the note is left alone.
 pub fn remove_task_block(text: &str, draft: &ReminderDraft) -> Option<String> {
-    let at = draft.block_range.start;
-    let in_place = text.get(at..at + draft.block.len()) == Some(draft.block.as_str())
+    remove_block(text, &draft.block, draft.block_range.start)
+}
+
+/// [`remove_task_block`] for any sent block: `block` as it sat at byte
+/// offset `at` when its draft was made.
+pub fn remove_block(text: &str, block: &str, at: usize) -> Option<String> {
+    let in_place = text.get(at..at + block.len()) == Some(block)
         && starts_line(text, at)
-        && ends_line(text, at + draft.block.len());
+        && ends_line(text, at + block.len());
     let start = if in_place {
         at
     } else {
         let mut found = text
-            .match_indices(draft.block.as_str())
+            .match_indices(block)
             .map(|(i, _)| i)
-            .filter(|&i| starts_line(text, i) && ends_line(text, i + draft.block.len()));
+            .filter(|&i| starts_line(text, i) && ends_line(text, i + block.len()));
         let first = found.next()?;
         if found.next().is_some() {
             return None;
         }
         first
     };
-    let end = start + draft.block.len();
+    let end = start + block.len();
     let (cut_start, cut_end) = if text[end..].starts_with('\n') {
         (start, end + 1)
     } else if start > 0 {
@@ -463,6 +536,40 @@ mod tests {
             "* plan trip\n\t* book train\n\t\tseat by window\n\n\t- pack"
         );
         assert_eq!(remove_task_block(text, &draft).unwrap(), "* next task\n");
+    }
+
+    #[test]
+    fn event_from_a_timed_range_line() {
+        let text = "* call Simon at 14:00-15:30 #work\n\tagenda: prices\n- 23:30-00:30 late call\n";
+        let draft = event_draft(text, 0, Some(d(2026, 12, 13))).unwrap();
+        assert_eq!(draft.title, "call Simon #work");
+        assert_eq!(draft.start, d(2026, 12, 13).and_time(t(14, 0)));
+        assert_eq!(draft.end, d(2026, 12, 13).and_time(t(15, 30)));
+        assert_eq!(draft.notes, "agenda: prices");
+        assert_eq!(
+            remove_block(text, &draft.block, draft.block_range.start).unwrap(),
+            "- 23:30-00:30 late call\n"
+        );
+        // A range crossing midnight ends the next day; a bullet can be sent.
+        let late = event_draft(text, 2, Some(d(2026, 12, 13))).unwrap();
+        assert_eq!(late.title, "late call");
+        assert_eq!(late.end, d(2026, 12, 14).and_time(t(0, 30)));
+    }
+
+    #[test]
+    fn event_defaults_and_refusals() {
+        let text = "* 9:30am standup >2026-12-20\n* no time here\n* [x] 10:00 done\n## 11:00 heading\n* 12:00 lunch\n";
+        let draft = event_draft(text, 0, Some(d(2026, 12, 13))).unwrap();
+        assert_eq!(draft.start, d(2026, 12, 20).and_time(t(9, 30)));
+        assert_eq!(draft.end, d(2026, 12, 20).and_time(t(10, 0)));
+        assert_eq!(event_draft(text, 1, Some(d(2026, 12, 13))), None, "no time");
+        assert_eq!(
+            event_draft(text, 2, Some(d(2026, 12, 13))),
+            None,
+            "done task"
+        );
+        assert_eq!(event_draft(text, 3, Some(d(2026, 12, 13))), None, "heading");
+        assert_eq!(event_draft(text, 4, None), None, "no day");
     }
 
     #[test]

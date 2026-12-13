@@ -144,6 +144,64 @@ pub fn remove_task_block(text: String, draft: FfiReminderDraft) -> Option<String
     kairn_core::remove_task_block(&text, &core)
 }
 
+/// What a calendar event made from a timed note line says, and the block of
+/// the note that goes with it. Pass `block` and `block_start` back to
+/// [`remove_line_block`].
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct FfiEventDraft {
+    pub title: String,
+    pub start_date: FfiDate,
+    pub start_minutes: u32,
+    pub end_date: FfiDate,
+    pub end_minutes: u32,
+    /// The lines indented under the line, dedented; empty when none.
+    pub notes: String,
+    /// The line and its indented lines as they sit in the note.
+    pub block: String,
+    /// Byte offset of `block` in the note when the draft was made.
+    pub block_start: u64,
+}
+
+/// The event to make from line `line_idx` of `text`; `None` unless the line
+/// is an open task, a bullet or plain text with a time and a day (its
+/// `>date`, else `note_day`). A line with only a start time lasts 30
+/// minutes; a range crossing midnight ends the next day.
+#[uniffi::export]
+pub fn event_draft(
+    text: String,
+    line_idx: u64,
+    note_day: Option<FfiDate>,
+) -> Option<FfiEventDraft> {
+    let note_day = note_day.and_then(FfiDate::to_naive);
+    let d = kairn_core::event_draft(&text, line_idx as usize, note_day)?;
+    Some(FfiEventDraft {
+        title: d.title,
+        start_date: d.start.date().into(),
+        start_minutes: minutes(d.start.time()),
+        end_date: d.end.date().into(),
+        end_minutes: minutes(d.end.time()),
+        notes: d.notes,
+        block: d.block,
+        block_start: d.block_range.start as u64,
+    })
+}
+
+/// `text` without `block` (and the line break ending it), found at byte
+/// offset `block_start` or, failing that, anywhere it occurs exactly once;
+/// `None` when it cannot be found unambiguously.
+#[uniffi::export]
+pub fn remove_line_block(text: String, block: String, block_start: u64) -> Option<String> {
+    kairn_core::remove_block(&text, &block, block_start as usize)
+}
+
+/// `text` with each line whose only change from a line of `base` is
+/// straight quotes turned typographic put back as `base` has it; `None`
+/// when no line needed it. Call before writing a note over `base`.
+#[uniffi::export]
+pub fn keep_quote_style(base: String, text: String) -> Option<String> {
+    kairn_core::keep_quote_style(&base, &text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +251,21 @@ mod tests {
             .collect();
         assert_eq!(ids, [("old", true), ("a", false)]);
         assert_eq!(got[1].reminder.due_minutes, Some(600));
+    }
+
+    #[test]
+    fn event_draft_and_quote_guard_cross_the_bridge() {
+        let text = "- 23:30-00:30 late call\n* next\n".to_string();
+        let d = event_draft(text.clone(), 0, Some(date(13))).unwrap();
+        assert_eq!((d.start_date, d.start_minutes), (date(13), 1410));
+        assert_eq!((d.end_date, d.end_minutes), (date(14), 30));
+        assert_eq!(
+            remove_line_block(text, d.block, d.block_start).as_deref(),
+            Some("* next\n")
+        );
+        assert_eq!(
+            keep_quote_style("* Mike's\n".into(), "* Mike\u{2019}s\n".into()).as_deref(),
+            Some("* Mike's\n")
+        );
     }
 }
