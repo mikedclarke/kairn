@@ -1031,7 +1031,7 @@ impl SettingsEditor {
                 settings.show_calendar_events,
             ))
             .child(note(
-                "Events show above the day's note and in the sidebar timeline. Read only.",
+                "Events show above the day's note and in the sidebar timeline. Send a timed line to Calendar from a note.",
             ));
         if agenda_access[0] == Access::NoAccess {
             page = page.child(refused(Kind::Events));
