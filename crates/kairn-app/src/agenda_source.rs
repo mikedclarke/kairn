@@ -5,7 +5,6 @@
 //! events and reminders belong to a day is decided in `kairn_core::agenda`;
 //! this module fetches, caches, and carries out ticks and new reminders.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -673,28 +672,29 @@ pub(crate) fn normalized_end(
         .unwrap_or(end)
 }
 
-/// Per-calendar colours of a store's collections, by id.
-pub(crate) fn colors_by_id(items: &[Collection]) -> HashMap<String, String> {
-    items
-        .iter()
-        .map(|c| (c.id.clone(), c.color.clone()))
-        .collect()
-}
-
 #[cfg(debug_assertions)]
 mod fixture {
     //! A store read from a JSON file, for running the app with known events
     //! and reminders and no OS prompts. Ticks and new reminders change the
     //! in-memory copy only. Debug builds only.
 
+    use std::collections::HashMap;
     use std::path::Path;
 
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
     use parking_lot::Mutex;
     use serde_json::Value;
 
-    use super::{Access, Backend, Collection, Kind, colors_by_id};
+    use super::{Access, Backend, Collection, Kind};
     use kairn_core::agenda::{CalendarEvent, Reminder, ReminderDraft};
+
+    /// Each collection's colour, by id.
+    fn colors_by_id(items: &[Collection]) -> HashMap<String, String> {
+        items
+            .iter()
+            .map(|c| (c.id.clone(), c.color.clone()))
+            .collect()
+    }
 
     pub(super) struct FixtureStore {
         calendars: Vec<Collection>,
