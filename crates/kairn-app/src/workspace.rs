@@ -127,7 +127,7 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     pub(crate) overlay_focus: FocusHandle,
     pub layout: LayoutMode,
-    sidebar_open: bool,
+    pub(crate) sidebar_open: bool,
     /// The one open overlay (picker, switcher, or capture), if any.
     pub(crate) overlay: Option<Overlay>,
     /// The settings page, replacing the whole area below the titlebar while
@@ -260,6 +260,9 @@ pub struct Workspace {
     /// live there too), plus the shared debounce task draining their events.
     pub(crate) _library_watchers: Vec<notify::RecommendedWatcher>,
     pub(crate) _library_watch_task: Option<Task<()>>,
+    /// The OS calendar and reminders store as the day view and timeline
+    /// show it (macOS; empty elsewhere).
+    pub(crate) agenda: crate::agenda_source::Agenda,
 }
 
 impl Workspace {
@@ -414,8 +417,10 @@ impl Workspace {
             _notes_watch_task: notes_watch_task,
             _library_watchers: library_watchers,
             _library_watch_task: library_watch_task,
+            agenda: Default::default(),
         };
         this.reload_notes(cx);
+        this.init_agenda(window, cx);
         // No session on launch: the terminal pane opens on the start page
         // and the first session is whatever the user picks there.
         let _ = window;

@@ -324,6 +324,9 @@ impl Workspace {
                 NoteEditorEvent::DragMoved { position } => {
                     this.on_drag_moved(*position, cx);
                 }
+                NoteEditorEvent::SendToReminders { line_idx } => {
+                    this.send_to_reminders(*line_idx, cx);
+                }
             },
         ));
         self.note_editor = Some(editor);
@@ -1570,6 +1573,7 @@ impl Workspace {
     /// Re-read the pane's document and everything the sidebar derives from
     /// the notes: calendar indicators, open-task counts, the Notes tree.
     pub fn reload_notes(&mut self, cx: &mut Context<Self>) {
+        self.sync_agenda_day(cx);
         self.root_missing = (self.notes_root_override.is_some()
             || self.settings.notes_root.as_deref().is_some_and(|r| !r.is_empty()))
             && !self.notes_root.is_dir();

@@ -53,6 +53,7 @@ actions!(
         EditorSelectDocEnd,
         EditorDeleteWordBack,
         EditorDeleteToLineStart,
+        SendToReminders,
         Session1,
         Session2,
         Session3,
@@ -214,6 +215,14 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("ctrl-a", EditorSelectAll, Some("NoteEditor")),
         ]);
     }
+    // Apple Reminders exists only on macOS; elsewhere the action is unbound.
+    if cfg!(target_os = "macos") {
+        keys.push(KeyBinding::new(
+            "cmd-shift-r",
+            SendToReminders,
+            Some("NoteEditor"),
+        ));
+    }
     cx.bind_keys(keys);
     // Word, line, and document motions on each platform's native text
     // chords: Option/Cmd arrows on macOS, Ctrl arrows and Home/End on Linux.
@@ -299,7 +308,13 @@ pub fn keybind_list() -> Vec<(&'static str, Vec<(String, &'static str)>)> {
                 (chord("X"), "Cut"),
                 (chord("V"), "Paste"),
                 (chord("A"), "Select all"),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                cfg!(target_os = "macos")
+                    .then(|| (chord_shift("R"), "Send the task to Apple Reminders")),
+            )
+            .collect(),
         ),
         (
             "Notes: cursor",

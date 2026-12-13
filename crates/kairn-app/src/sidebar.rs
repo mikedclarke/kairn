@@ -68,6 +68,7 @@ impl Workspace {
                     .size_full(),
                 )
                 .child(self.render_calendar_component(t, drop_day, cx))
+                .children(self.render_timeline_strip(t, cx))
                 .child(
                     div()
                         .id("sidebar-scroll")
@@ -1063,7 +1064,19 @@ impl Workspace {
             );
         }
 
-        if self.day_timeline.is_empty() {
+        // The OS calendar's events and reminders for the day: timed ones on
+        // the grid beside the note's blocks, the rest in a strip on top.
+        let day = self.selected_day;
+        let (agenda_events, agenda_reminders) = self.agenda_items(day);
+        let day_start = day.and_time(chrono::NaiveTime::MIN);
+        let timed_events: Vec<&kairn_core::CalendarEvent> =
+            agenda_events.iter().filter(|e| !e.all_day).collect();
+        let timed_reminders: Vec<&kairn_core::DayReminder> = agenda_reminders
+            .iter()
+            .filter(|r| !r.overdue && r.reminder.due_time.is_some())
+            .collect();
+
+        if self.day_timeline.is_empty() && timed_events.is_empty() && timed_reminders.is_empty() {
             rows = rows.child(
                 div()
                     .absolute()
@@ -1076,9 +1089,9 @@ impl Workspace {
             );
         }
 
-        // Greedy two-lane layout so overlapping blocks sit side by side
-        // instead of covering each other.
-        let spans: Vec<(i32, i32)> = self
+        // Note blocks, then events, then reminder markers, laid out in
+        // side-by-side columns wherever they overlap.
+        let mut spans: Vec<(i32, i32)> = self
             .day_timeline
             .iter()
             .map(|b| {
@@ -1086,7 +1099,34 @@ impl Workspace {
                 (s, b.end.map(&min_of).unwrap_or(s + 30).max(s + 15))
             })
             .collect();
-        let mut lane_busy_until = [i32::MIN, i32::MIN];
+        let notes_n = spans.len();
+        for e in &timed_events {
+            let s = ((e.start - day_start).num_minutes().clamp(0, 24 * 60)) as i32;
+            let end = ((e.end - day_start).num_minutes().clamp(0, 24 * 60)) as i32;
+            spans.push((s.min(24 * 60 - 15), end.max(s + 15)));
+        }
+        for r in &timed_reminders {
+            let s = r.reminder.due_time.map(&min_of).unwrap_or(0);
+            spans.push((s, s + 20));
+        }
+        let columns = timeline_columns(&spans);
+        let mut layer = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(GUTTER))
+            .right(px(10.))
+            .h(hour_h * 24.);
+        let place = |ix: usize, y: gpui::Pixels, h: gpui::Pixels| {
+            let (col, cols) = columns[ix];
+            div()
+                .absolute()
+                .top(y)
+                .h(h)
+                .left(gpui::relative(col as f32 / cols as f32))
+                .w(gpui::relative(1. / cols as f32))
+                .when(col + 1 < cols, |d| d.pr(px(3.)))
+        };
+
         for (ix, block) in self.day_timeline.iter().enumerate() {
             let (mut s_min, mut e_min) = spans[ix];
             let live = match &self.timeline_drag {
@@ -1098,12 +1138,6 @@ impl Workspace {
                 }
                 _ => false,
             };
-            let shared = spans
-                .iter()
-                .enumerate()
-                .any(|(j, &(s, e))| j != ix && s < spans[ix].1 && spans[ix].0 < e);
-            let lane = usize::from(spans[ix].0 < lane_busy_until[0]);
-            lane_busy_until[lane] = lane_busy_until[lane].max(spans[ix].1);
 
             let y = hour_h * (s_min as f32 / 60.);
             let h = (hour_h * ((e_min - s_min) as f32 / 60.)).max(px(17.));
@@ -1121,9 +1155,8 @@ impl Workspace {
 
             let mut card = div()
                 .id(("timeline-block", ix))
-                .absolute()
-                .top(y)
-                .h(h)
+                .relative()
+                .size_full()
                 .rounded(px(6.))
                 .bg(t.sel)
                 .border_1()
@@ -1143,11 +1176,6 @@ impl Workspace {
                         this.timeline_grab(ix, false, ev.position, cx);
                     }),
                 );
-            card = match (shared, lane) {
-                (false, _) => card.left(px(GUTTER)).right(px(10.)),
-                (true, 0) => card.left(px(GUTTER)).right(gpui::relative(0.52)),
-                (true, _) => card.left(gpui::relative(0.52)).right(px(10.)),
-            };
             let label: String = if block.label.is_empty() {
                 "(untitled)".to_string()
             } else {
@@ -1181,8 +1209,70 @@ impl Workspace {
                         }),
                     ),
             );
-            rows = rows.child(card);
+            layer = layer.child(place(ix, y, h).child(card));
         }
+
+        // Events: read only, so no drag handlers; a pointer press on one
+        // does nothing.
+        for (j, event) in timed_events.iter().enumerate() {
+            let ix = notes_n + j;
+            let (s_min, e_min) = spans[ix];
+            let color = crate::agenda_source::hex_color(&event.color).unwrap_or(t.faint);
+            let y = hour_h * (s_min as f32 / 60.);
+            let h = (hour_h * ((e_min - s_min) as f32 / 60.)).max(px(17.));
+            let card = div()
+                .size_full()
+                .rounded_r(px(6.))
+                .bg(color.opacity(0.16))
+                .border_l_2()
+                .border_color(color)
+                .px(px(7.))
+                .py(px(2.))
+                .overflow_hidden()
+                .text_size(t.ui_px(10.5))
+                .text_color(t.text)
+                .child(div().whitespace_nowrap().child(event.title.clone()));
+            layer = layer.child(place(ix, y, h).child(card));
+        }
+
+        // Timed reminders: a tick marker and the title at their time; the
+        // marker ticks the reminder off.
+        for (k, item) in timed_reminders.iter().enumerate() {
+            let ix = notes_n + timed_events.len() + k;
+            let r = &item.reminder;
+            let color = crate::agenda_source::hex_color(&r.color).unwrap_or(t.faint);
+            let y = hour_h * (spans[ix].0 as f32 / 60.) - px(1.);
+            let id = r.id.clone();
+            let done = r.completed;
+            let marker = div()
+                .size_full()
+                .flex()
+                .items_start()
+                .gap(px(5.))
+                .text_size(t.ui_px(10.5))
+                .text_color(if done { t.faint } else { t.text })
+                .child(
+                    crate::panes::tick_box(t, color, done)
+                        .id(("timeline-reminder", k))
+                        .mt(px(1.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_reminder(&id, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(done, |d| d.line_through())
+                        .child(r.title.clone()),
+                );
+            layer = layer.child(place(ix, y, px(17.)).child(marker));
+        }
+        rows = rows.child(layer);
 
         // The strip slides open from under the calendar rather than popping.
         div()
@@ -1196,6 +1286,105 @@ impl Workspace {
                 |this, delta| this.mt(px((delta - 1.) * 14.)).opacity(delta),
             )
             .into_any_element()
+    }
+
+    /// All-day events, overdue reminders and untimed reminders of the
+    /// selected day, one line each, pinned above the timeline's hour grid
+    /// so they stay in view whatever hour the grid is scrolled to. `None`
+    /// when there are none.
+    fn render_timeline_strip(
+        &self,
+        t: &KairnTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (agenda_events, agenda_reminders) = self.agenda_items(self.selected_day);
+        // All-day events, overdue reminders and untimed reminders: one line
+        // each above the grid.
+        let all_day: Vec<&kairn_core::CalendarEvent> =
+            agenda_events.iter().filter(|e| e.all_day).collect();
+        let untimed: Vec<&kairn_core::DayReminder> = agenda_reminders
+            .iter()
+            .filter(|r| r.overdue || r.reminder.due_time.is_none())
+            .collect();
+        if all_day.is_empty() && untimed.is_empty() {
+            return None;
+        }
+        let strip = {
+            let line = || {
+                div()
+                    .h(t.ui_px(18.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(t.ui_px(10.5))
+                    .text_color(t.text)
+            };
+            let title = |text: String| {
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(text)
+            };
+            let mut strip = div()
+                .px(px(10.))
+                .pt(px(6.))
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col();
+            for event in &all_day {
+                let color = crate::agenda_source::hex_color(&event.color).unwrap_or(t.faint);
+                strip = strip.child(
+                    line()
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h(t.ui_px(12.))
+                                .flex_none()
+                                .rounded(px(1.5))
+                                .bg(color),
+                        )
+                        .child(title(event.title.clone())),
+                );
+            }
+            for (k, item) in untimed.iter().enumerate() {
+                let r = &item.reminder;
+                let color = crate::agenda_source::hex_color(&r.color).unwrap_or(t.faint);
+                let id = r.id.clone();
+                let done = r.completed;
+                strip = strip.child(
+                    line()
+                        .child(
+                            crate::panes::tick_box(t, color, done)
+                                .id(("timeline-strip-reminder", k))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_reminder(&id, cx);
+                                })),
+                        )
+                        .when(item.overdue, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(t.amber)
+                                    .font_family(t.mono_font.clone())
+                                    .text_size(t.ui_px(9.))
+                                    .child(r.due_date.format("%-d %b").to_string()),
+                            )
+                        })
+                        .child(
+                            title(r.title.clone())
+                                .when(done, |d| d.text_color(t.faint).line_through()),
+                        ),
+                );
+            }
+            strip
+        };
+        Some(strip.into_any_element())
     }
 
     fn render_calendar(
@@ -1800,4 +1989,70 @@ fn library_drop_zone(
     .drag_over::<LibraryDrag>(move |style, _, _, _| {
         style.bg(accent.opacity(0.18)).text_color(accent)
     })
+}
+
+/// Side-by-side columns for overlapping spans (minutes from midnight,
+/// end exclusive): each span gets `(column, columns)`, where `columns` is
+/// how many its overlapping group needs. Spans that overlap nothing take the
+/// full width; a group places each span in the first column free at its
+/// start, in start order.
+pub(crate) fn timeline_columns(spans: &[(i32, i32)]) -> Vec<(usize, usize)> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&i| (spans[i].0, std::cmp::Reverse(spans[i].1)));
+    let mut out = vec![(0, 1); spans.len()];
+    let mut group: Vec<usize> = Vec::new();
+    let mut busy_until: Vec<i32> = Vec::new();
+    let mut group_end = i32::MIN;
+    let flush = |group: &mut Vec<usize>, busy: &mut Vec<i32>, out: &mut Vec<(usize, usize)>| {
+        for &i in group.iter() {
+            out[i].1 = busy.len().max(1);
+        }
+        group.clear();
+        busy.clear();
+    };
+    for i in order {
+        let (start, end) = spans[i];
+        if start >= group_end {
+            flush(&mut group, &mut busy_until, &mut out);
+            group_end = i32::MIN;
+        }
+        let col = match busy_until.iter().position(|&until| until <= start) {
+            Some(col) => col,
+            None => {
+                busy_until.push(i32::MIN);
+                busy_until.len() - 1
+            }
+        };
+        busy_until[col] = end;
+        out[i].0 = col;
+        group.push(i);
+        group_end = group_end.max(end);
+    }
+    flush(&mut group, &mut busy_until, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::timeline_columns;
+
+    #[test]
+    fn lone_spans_take_the_full_width() {
+        assert_eq!(
+            timeline_columns(&[(540, 600), (600, 660)]),
+            [(0, 1), (0, 1)]
+        );
+        assert_eq!(timeline_columns(&[]), []);
+    }
+
+    #[test]
+    fn overlaps_share_the_width_and_reuse_free_columns() {
+        // 9:00-10:00 and 9:30-10:30 overlap: two columns. 10:00-11:00 starts
+        // when the first ends, so it reuses column 0 in the same group.
+        let spans = [(540, 600), (570, 630), (600, 660), (720, 780)];
+        assert_eq!(timeline_columns(&spans), [(0, 2), (1, 2), (0, 2), (0, 1)]);
+        // Three at once need three columns, whatever order they come in.
+        let three = [(600, 660), (540, 700), (570, 650)];
+        assert_eq!(timeline_columns(&three), [(2, 3), (0, 3), (1, 3)]);
+    }
 }

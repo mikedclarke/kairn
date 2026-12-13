@@ -35,8 +35,16 @@ use crate::keymap::{
     EditorSelectDocEnd, EditorSelectDocStart, EditorSelectDown, EditorSelectLeft,
     EditorSelectLineEnd, EditorSelectLineStart, EditorSelectRight, EditorSelectUp,
     EditorSelectWordLeft, EditorSelectWordRight, EditorUp, EditorWordLeft, EditorWordRight,
+    SendToReminders,
 };
 use crate::theme::{self, KairnTheme, KairnThemeExt as _};
+
+/// Whether Send to Reminders is offered (the reminders switch is on with
+/// access); never on platforms without the store.
+fn reminders_ready(cx: &App) -> bool {
+    cx.try_global::<crate::agenda_source::RemindersReady>()
+        .is_some_and(|r| r.0)
+}
 
 /// Debounce before unsaved changes autosave, matching the old line editor.
 const AUTOSAVE_MS: u64 = 800;
@@ -67,6 +75,9 @@ pub enum NoteEditorEvent {
     /// A moved line drag's pointer position, every move: the workspace's
     /// hold-menu state machine ticks on these.
     DragMoved { position: Point<Pixels> },
+    /// Send to Reminders on the task at this line index; the workspace
+    /// saves the reminder and then calls [`NoteEditor::remove_sent_block`].
+    SendToReminders { line_idx: usize },
 }
 
 pub struct NoteEditor {
@@ -95,6 +106,9 @@ pub struct NoteEditor {
     /// The link under the last right-click, captured on mouse down so the
     /// context menu (built a frame later) can offer to open it.
     menu_link: Option<notes::LinkTarget>,
+    /// The line index under the last right-click, for the menu's Send to
+    /// Reminders; `None` when the click was below the text.
+    menu_line: Option<usize>,
     focus_handle: FocusHandle,
     pub scroll_handle: ScrollHandle,
     /// Focus as of the last frame; edge-detected in prepaint (the blink
@@ -351,6 +365,7 @@ impl NoteEditor {
             ime_marked: None,
             hovered_link: None,
             menu_link: None,
+            menu_line: None,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             focused: false,
@@ -1173,6 +1188,9 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) {
         self.menu_link = self.link_at(event.position);
+        self.menu_line = self
+            .offset_for_point(event.position)
+            .map(|offset| self.text()[..offset].matches('\n').count());
         cx.notify();
     }
 
@@ -1618,6 +1636,63 @@ impl NoteEditor {
         self.after_edit(cx);
     }
 
+    /// The line Send to Reminders acts on: the one under the last
+    /// right-click, else the caret's.
+    fn reminder_line(&self, from_menu: bool) -> usize {
+        match (from_menu, self.menu_line) {
+            (true, Some(line)) => line,
+            _ => self.text()[..self.cursor.min(self.text().len())]
+                .matches('\n')
+                .count(),
+        }
+    }
+
+    fn on_send_to_reminders(
+        &mut self,
+        _: &SendToReminders,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_idx = self.reminder_line(false);
+        if !reminders_ready(cx) || notes::reminder_draft(self.text(), line_idx, None).is_none() {
+            cx.propagate();
+            return;
+        }
+        cx.emit(NoteEditorEvent::SendToReminders { line_idx });
+    }
+
+    /// Take a sent task's block out of the note as one ordinary, undoable
+    /// edit, matched against the text as it is now. `false` when the block
+    /// can no longer be found unambiguously; the note is then left alone.
+    pub fn remove_sent_block(
+        &mut self,
+        draft: &notes::ReminderDraft,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(after) = notes::remove_task_block(self.text(), draft) else {
+            return false;
+        };
+        let before = self.text();
+        let prefix = before
+            .bytes()
+            .zip(after.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = before[prefix..]
+            .bytes()
+            .rev()
+            .zip(after[prefix..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let removed = prefix..before.len() - suffix;
+        let inserted = after[prefix..after.len() - suffix].to_string();
+        self.buffer.break_undo_group();
+        self.cursor = self.buffer.edit(removed, &inserted, self.cursor, now_ms());
+        self.buffer.break_undo_group();
+        self.after_edit(cx);
+        true
+    }
+
     /// Abandon any in-flight line drag (Escape): nothing has been edited
     /// yet, so letting go of the state is the whole cancel.
     pub fn cancel_drag(&mut self, cx: &mut Context<Self>) {
@@ -1862,6 +1937,7 @@ impl Render for NoteEditor {
             .on_action(cx.listener(Self::on_select_doc_end))
             .on_action(cx.listener(Self::on_delete_word_back))
             .on_action(cx.listener(Self::on_delete_to_line_start))
+            .on_action(cx.listener(Self::on_send_to_reminders))
             .child(NoteEditorElement { editor: cx.entity().clone() })
             .context_menu(move |menu, _, cx| {
                 let Some(strong) = editor.upgrade() else { return menu };
@@ -1882,6 +1958,21 @@ impl Render for NoteEditor {
                             let target = target.clone();
                             ed.update(cx, |ed, cx| ed.open_link(target, cx));
                         }))
+                        .separator();
+                }
+                let line_idx = strong.read(cx).reminder_line(true);
+                if reminders_ready(cx)
+                    && notes::reminder_draft(strong.read(cx).text(), line_idx, None).is_some()
+                {
+                    let ed = strong.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Send to Reminders").on_click(move |_, _, cx| {
+                                ed.update(cx, |_, cx| {
+                                    cx.emit(NoteEditorEvent::SendToReminders { line_idx })
+                                });
+                            }),
+                        )
                         .separator();
                 }
                 let ed = strong.clone();
