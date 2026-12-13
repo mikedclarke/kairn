@@ -284,13 +284,21 @@ impl Workspace {
             return;
         };
         let text = disk_text.unwrap_or_default();
+        let note_day = matches!(self.view, PaneView::Day).then_some(self.selected_day);
         if let Some(editor) = &self.note_editor
             && editor.read(cx).path == path
         {
-            editor.update(cx, |ed, cx| ed.reconcile_from_disk(text, cx));
+            editor.update(cx, |ed, cx| {
+                ed.set_note_day(note_day);
+                ed.reconcile_from_disk(text, cx);
+            });
             return;
         }
-        let editor = cx.new(|cx| NoteEditor::new(path, text, seed, cx));
+        let editor = cx.new(|cx| {
+            let mut ed = NoteEditor::new(path, text, seed, cx);
+            ed.set_note_day(note_day);
+            ed
+        });
         self._note_editor_sub = Some(cx.subscribe(
             &editor,
             |this, _editor, event: &NoteEditorEvent, cx| match event {
@@ -326,6 +334,9 @@ impl Workspace {
                 }
                 NoteEditorEvent::SendToReminders { line_idx } => {
                     this.send_to_reminders(*line_idx, cx);
+                }
+                NoteEditorEvent::SendToCalendar { line_idx } => {
+                    this.send_to_calendar(*line_idx, cx);
                 }
             },
         ));

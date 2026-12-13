@@ -35,7 +35,7 @@ use crate::keymap::{
     EditorSelectDocEnd, EditorSelectDocStart, EditorSelectDown, EditorSelectLeft,
     EditorSelectLineEnd, EditorSelectLineStart, EditorSelectRight, EditorSelectUp,
     EditorSelectWordLeft, EditorSelectWordRight, EditorUp, EditorWordLeft, EditorWordRight,
-    SendToReminders,
+    SendToCalendar, SendToReminders,
 };
 use crate::theme::{self, KairnTheme, KairnThemeExt as _};
 
@@ -43,6 +43,13 @@ use crate::theme::{self, KairnTheme, KairnThemeExt as _};
 /// access); never on platforms without the store.
 fn reminders_ready(cx: &App) -> bool {
     cx.try_global::<crate::agenda_source::RemindersReady>()
+        .is_some_and(|r| r.0)
+}
+
+/// Whether Send to Calendar is offered (the calendar switch is on with
+/// access); never on platforms without the store.
+fn calendar_ready(cx: &App) -> bool {
+    cx.try_global::<crate::agenda_source::CalendarReady>()
         .is_some_and(|r| r.0)
 }
 
@@ -78,6 +85,9 @@ pub enum NoteEditorEvent {
     /// Send to Reminders on the task at this line index; the workspace
     /// saves the reminder and then calls [`NoteEditor::remove_sent_block`].
     SendToReminders { line_idx: usize },
+    /// Send to Calendar on the timed line at this line index; the workspace
+    /// saves the event and then calls [`NoteEditor::remove_sent_block`].
+    SendToCalendar { line_idx: usize },
 }
 
 pub struct NoteEditor {
@@ -107,8 +117,12 @@ pub struct NoteEditor {
     /// context menu (built a frame later) can offer to open it.
     menu_link: Option<notes::LinkTarget>,
     /// The line index under the last right-click, for the menu's Send to
-    /// Reminders; `None` when the click was below the text.
+    /// Reminders and Send to Calendar; `None` when the click was below the
+    /// text.
     menu_line: Option<usize>,
+    /// The date of the daily note this editor holds; `None` for any other
+    /// note. A timed line needs a day to become an event.
+    note_day: Option<chrono::NaiveDate>,
     focus_handle: FocusHandle,
     pub scroll_handle: ScrollHandle,
     /// Focus as of the last frame; edge-detected in prepaint (the blink
@@ -366,6 +380,7 @@ impl NoteEditor {
             hovered_link: None,
             menu_link: None,
             menu_line: None,
+            note_day: None,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             focused: false,
@@ -1636,8 +1651,13 @@ impl NoteEditor {
         self.after_edit(cx);
     }
 
-    /// The line Send to Reminders acts on: the one under the last
-    /// right-click, else the caret's.
+    /// Set the daily note's date (`None` when the note is not a day).
+    pub fn set_note_day(&mut self, day: Option<chrono::NaiveDate>) {
+        self.note_day = day;
+    }
+
+    /// The line Send to Reminders and Send to Calendar act on: the one under
+    /// the last right-click, else the caret's.
     fn reminder_line(&self, from_menu: bool) -> usize {
         match (from_menu, self.menu_line) {
             (true, Some(line)) => line,
@@ -1661,15 +1681,22 @@ impl NoteEditor {
         cx.emit(NoteEditorEvent::SendToReminders { line_idx });
     }
 
-    /// Take a sent task's block out of the note as one ordinary, undoable
-    /// edit, matched against the text as it is now. `false` when the block
-    /// can no longer be found unambiguously; the note is then left alone.
-    pub fn remove_sent_block(
-        &mut self,
-        draft: &notes::ReminderDraft,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(after) = notes::remove_task_block(self.text(), draft) else {
+    fn on_send_to_calendar(&mut self, _: &SendToCalendar, _: &mut Window, cx: &mut Context<Self>) {
+        let line_idx = self.reminder_line(false);
+        if !calendar_ready(cx) || notes::event_draft(self.text(), line_idx, self.note_day).is_none()
+        {
+            cx.propagate();
+            return;
+        }
+        cx.emit(NoteEditorEvent::SendToCalendar { line_idx });
+    }
+
+    /// Take a sent line's block (`block` as it sat at byte offset `at` when
+    /// its draft was made) out of the note as one ordinary, undoable edit,
+    /// matched against the text as it is now. `false` when the block can no
+    /// longer be found unambiguously; the note is then left alone.
+    pub fn remove_sent_block(&mut self, block: &str, at: usize, cx: &mut Context<Self>) -> bool {
+        let Some(after) = notes::remove_block(self.text(), block, at) else {
             return false;
         };
         let before = self.text();
@@ -1938,6 +1965,7 @@ impl Render for NoteEditor {
             .on_action(cx.listener(Self::on_delete_word_back))
             .on_action(cx.listener(Self::on_delete_to_line_start))
             .on_action(cx.listener(Self::on_send_to_reminders))
+            .on_action(cx.listener(Self::on_send_to_calendar))
             .child(NoteEditorElement { editor: cx.entity().clone() })
             .context_menu(move |menu, _, cx| {
                 let Some(strong) = editor.upgrade() else { return menu };
@@ -1960,20 +1988,39 @@ impl Render for NoteEditor {
                         }))
                         .separator();
                 }
-                let line_idx = strong.read(cx).reminder_line(true);
-                if reminders_ready(cx)
-                    && notes::reminder_draft(strong.read(cx).text(), line_idx, None).is_some()
-                {
+                let (line_idx, to_reminders, to_calendar) = {
+                    let ed = strong.read(cx);
+                    let line_idx = ed.reminder_line(true);
+                    (
+                        line_idx,
+                        reminders_ready(cx)
+                            && notes::reminder_draft(ed.text(), line_idx, None).is_some(),
+                        calendar_ready(cx)
+                            && notes::event_draft(ed.text(), line_idx, ed.note_day).is_some(),
+                    )
+                };
+                if to_reminders {
                     let ed = strong.clone();
-                    menu = menu
-                        .item(
-                            PopupMenuItem::new("Send to Reminders").on_click(move |_, _, cx| {
-                                ed.update(cx, |_, cx| {
-                                    cx.emit(NoteEditorEvent::SendToReminders { line_idx })
-                                });
-                            }),
-                        )
-                        .separator();
+                    menu = menu.item(PopupMenuItem::new("Send to Reminders").on_click(
+                        move |_, _, cx| {
+                            ed.update(cx, |_, cx| {
+                                cx.emit(NoteEditorEvent::SendToReminders { line_idx })
+                            });
+                        },
+                    ));
+                }
+                if to_calendar {
+                    let ed = strong.clone();
+                    menu = menu.item(PopupMenuItem::new("Send to Calendar").on_click(
+                        move |_, _, cx| {
+                            ed.update(cx, |_, cx| {
+                                cx.emit(NoteEditorEvent::SendToCalendar { line_idx })
+                            });
+                        },
+                    ));
+                }
+                if to_reminders || to_calendar {
+                    menu = menu.separator();
                 }
                 let ed = strong.clone();
                 menu = menu.item(

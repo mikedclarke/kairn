@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _, Timelike as _};
-use kairn_core::agenda::{CalendarEvent, Reminder, ReminderDraft};
+use kairn_core::agenda::{CalendarEvent, EventDraft, Reminder, ReminderDraft};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2_core_graphics::{CGColor, CGColorRenderingIntent, CGColorSpace, kCGColorSpaceSRGB};
 use objc2_event_kit::{
     EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStatus, EKEventStore,
-    EKEventStoreChangedNotification, EKParticipantStatus, EKReminder,
+    EKEventStoreChangedNotification, EKParticipantStatus, EKReminder, EKSpan,
 };
 use objc2_foundation::{
     NSArray, NSCalendar, NSCalendarIdentifierGregorian, NSDate, NSDateComponents, NSError,
@@ -27,7 +27,8 @@ use objc2_foundation::{
 use parking_lot::Mutex;
 
 use crate::agenda_source::{
-    Access, Backend, Collection, Kind, due_from_components, hex_from_rgb, normalized_end,
+    Access, Backend, Collection, Kind, chosen_collection, due_from_components, hex_from_rgb,
+    normalized_end,
 };
 
 /// Longest wait for the store's asynchronous reminder fetch.
@@ -233,6 +234,7 @@ impl Store {
                             .map(|s| s.title().to_string())
                             .unwrap_or_else(|| "Other".into()),
                         color: calendar_hex(c),
+                        writable: c.allowsContentModifications(),
                     }
                 }
             })
@@ -369,6 +371,35 @@ impl Store {
             Ok(reminder.calendarItemIdentifier().to_string())
         }
     }
+
+    fn create_event(&self, draft: &EventDraft, calendar: Option<&str>) -> Result<String, String> {
+        // SAFETY: EventKit calls on the owning thread.
+        unsafe {
+            let writable: Vec<String> = self
+                .calendars(Kind::Events)
+                .iter()
+                .filter(|c| c.allowsContentModifications())
+                .map(|c| c.calendarIdentifier().to_string())
+                .collect();
+            let chosen = chosen_collection(calendar, &writable)
+                .and_then(|id| self.ek.calendarWithIdentifier(&NSString::from_str(id)));
+            let calendar = chosen
+                .or_else(|| self.ek.defaultCalendarForNewEvents())
+                .ok_or_else(|| "There is no calendar to save into.".to_string())?;
+            let event = EKEvent::eventWithEventStore(&self.ek);
+            event.setTitle(Some(&NSString::from_str(&draft.title)));
+            event.setStartDate(Some(&date_from(draft.start)));
+            event.setEndDate(Some(&date_from(draft.end)));
+            if !draft.notes.is_empty() {
+                event.setNotes(Some(&NSString::from_str(&draft.notes)));
+            }
+            event.setCalendar(Some(&calendar));
+            self.ek
+                .saveEvent_span_commit_error(&event, EKSpan::ThisEvent, true)
+                .map_err(|e| error_text(&e))?;
+            Ok(event.calendarItemIdentifier().to_string())
+        }
+    }
 }
 
 /// One occurrence as the shared rules take it, or `None` when it is
@@ -492,6 +523,15 @@ impl Backend for EventKitStore {
         .flatten()
     }
 
+    fn default_calendar(&self) -> Option<String> {
+        self.run(|s| {
+            // SAFETY: EventKit read on the owning thread.
+            unsafe { s.ek.defaultCalendarForNewEvents() }
+                .map(|c| unsafe { c.calendarIdentifier() }.to_string())
+        })
+        .flatten()
+    }
+
     fn events(&self, day: NaiveDate, hidden: &[String]) -> Vec<CalendarEvent> {
         let hidden = hidden.to_vec();
         self.run(move |s| s.events(day, &hidden))
@@ -513,6 +553,13 @@ impl Backend for EventKitStore {
         let draft = draft.clone();
         let list = list.map(str::to_string);
         self.run(move |s| s.create(&draft, list.as_deref()))
+            .unwrap_or_else(|| Err("The calendar store is not running.".into()))
+    }
+
+    fn create_event(&self, draft: &EventDraft, calendar: Option<&str>) -> Result<String, String> {
+        let draft = draft.clone();
+        let calendar = calendar.map(str::to_string);
+        self.run(move |s| s.create_event(&draft, calendar.as_deref()))
             .unwrap_or_else(|| Err("The calendar store is not running.".into()))
     }
 

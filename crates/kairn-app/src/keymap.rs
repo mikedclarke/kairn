@@ -54,6 +54,7 @@ actions!(
         EditorDeleteWordBack,
         EditorDeleteToLineStart,
         SendToReminders,
+        SendToCalendar,
         Session1,
         Session2,
         Session3,
@@ -215,11 +216,17 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("ctrl-a", EditorSelectAll, Some("NoteEditor")),
         ]);
     }
-    // Apple Reminders exists only on macOS; elsewhere the action is unbound.
+    // Apple Reminders and Calendar exist only on macOS; elsewhere the
+    // actions are unbound.
     if cfg!(target_os = "macos") {
         keys.push(KeyBinding::new(
             "cmd-shift-r",
             SendToReminders,
+            Some("NoteEditor"),
+        ));
+        keys.push(KeyBinding::new(
+            "cmd-shift-e",
+            SendToCalendar,
             Some("NoteEditor"),
         ));
     }
@@ -313,6 +320,10 @@ pub fn keybind_list() -> Vec<(&'static str, Vec<(String, &'static str)>)> {
             .chain(
                 cfg!(target_os = "macos")
                     .then(|| (chord_shift("R"), "Send the task to Apple Reminders")),
+            )
+            .chain(
+                cfg!(target_os = "macos")
+                    .then(|| (chord_shift("E"), "Send the timed line to Apple Calendar")),
             )
             .collect(),
         ),

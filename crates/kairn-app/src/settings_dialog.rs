@@ -912,7 +912,8 @@ impl SettingsEditor {
 
     /// The Calendar & Reminders tab: a switch per kind (turning one on is
     /// the only time Kairn asks macOS for access), the calendars and lists
-    /// by account with a switch each, and the list Send to Reminders uses.
+    /// by account with a switch each, and where Send to Calendar and Send to
+    /// Reminders save.
     /// These save as they change, like the sidebar switches.
     #[cfg(target_os = "macos")]
     fn render_calendar(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -923,7 +924,7 @@ impl SettingsEditor {
         let Some(ws) = self.workspace.upgrade() else {
             return div();
         };
-        let (settings, agenda_access, calendars, lists, store_default) = {
+        let (settings, agenda_access, calendars, lists, store_default, store_default_calendar) = {
             let ws = ws.read(cx);
             (
                 ws.settings.clone(),
@@ -934,6 +935,7 @@ impl SettingsEditor {
                 ws.agenda.calendars.clone(),
                 ws.agenda.lists.clone(),
                 ws.agenda.store_default_list.clone(),
+                ws.agenda.store_default_calendar.clone(),
             )
         };
         let weak = self.workspace.clone();
@@ -1034,11 +1036,69 @@ impl SettingsEditor {
         if agenda_access[0] == Access::NoAccess {
             page = page.child(refused(Kind::Events));
         } else if settings.show_calendar_events {
-            page = page.child(collection_switches(
-                Kind::Events,
-                &calendars,
-                &settings.hidden_calendars,
-            ));
+            let writable: Vec<Collection> =
+                calendars.iter().filter(|c| c.writable).cloned().collect();
+            let chosen = settings
+                .default_event_calendar
+                .as_ref()
+                .and_then(|id| writable.iter().find(|c| &c.id == id));
+            let current = chosen
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "Default calendar".to_string());
+            let chosen_id = chosen.map(|c| c.id.clone());
+            let default_name = store_default_calendar
+                .as_ref()
+                .and_then(|id| calendars.iter().find(|c| &c.id == id))
+                .map(|c| format!("Default calendar ({})", c.title))
+                .unwrap_or_else(|| "Default calendar".to_string());
+            let menu_weak = weak.clone();
+            page = page
+                .child(collection_switches(
+                    Kind::Events,
+                    &calendars,
+                    &settings.hidden_calendars,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_size(px(12.5)).child("New events go to"))
+                        .child(
+                            Button::new("calendar-default-calendar")
+                                .outline()
+                                .label(current)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let weak = menu_weak.clone();
+                                    let mut menu = menu.item(
+                                        PopupMenuItem::new(default_name.clone())
+                                            .checked(chosen_id.is_none())
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak.update(cx, |ws, cx| {
+                                                    ws.set_default_event_calendar(None, cx)
+                                                });
+                                            }),
+                                    );
+                                    for calendar in &writable {
+                                        let weak = menu_weak.clone();
+                                        let id = calendar.id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(calendar.title.clone())
+                                                .checked(
+                                                    chosen_id.as_deref()
+                                                        == Some(calendar.id.as_str()),
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    let id = id.clone();
+                                                    let _ = weak.update(cx, |ws, cx| {
+                                                        ws.set_default_event_calendar(Some(id), cx)
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                );
         }
 
         page = page

@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
-use gpui::{Context, Hsla, Task, Window};
+use gpui::{Context, Hsla, Task, WeakEntity, Window};
 use kairn_core::agenda::{
-    CalendarEvent, DayReminder, Reminder, ReminderDraft, day_events, day_reminders, reminder_draft,
+    CalendarEvent, DayReminder, EventDraft, Reminder, ReminderDraft, day_events, day_reminders,
+    event_draft, reminder_draft,
 };
 
+use crate::note_editor::NoteEditor;
 use crate::workspace::{PaneView, Workspace};
 
 /// The two kinds of item the store holds, each with its own permission.
@@ -53,6 +55,9 @@ pub struct Collection {
     pub account: String,
     /// `#RRGGBB`.
     pub color: String,
+    /// New items can be saved into it (a subscribed or read-only calendar
+    /// cannot take a new event).
+    pub writable: bool,
 }
 
 /// The store. Every call may block (EventKit answers synchronously or after
@@ -69,6 +74,9 @@ pub trait Backend: Send + Sync {
     /// The store's own default list for new reminders.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn default_list(&self) -> Option<String>;
+    /// The store's own default calendar for new events.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn default_calendar(&self) -> Option<String>;
     /// Event occurrences overlapping `day`, cancelled and declined ones and
     /// those on `hidden` calendars left out.
     fn events(&self, day: NaiveDate, hidden: &[String]) -> Vec<CalendarEvent>;
@@ -78,6 +86,10 @@ pub trait Backend: Send + Sync {
     /// Save a new reminder from `draft` into `list` (or the default list
     /// when that is unset or gone), returning its identifier.
     fn create_reminder(&self, draft: &ReminderDraft, list: Option<&str>) -> Result<String, String>;
+    /// Save a new event from `draft` into `calendar` (or the default
+    /// calendar when that is unset, gone or read-only), returning its
+    /// identifier.
+    fn create_event(&self, draft: &EventDraft, calendar: Option<&str>) -> Result<String, String>;
     /// The store's change signal, handed out once.
     fn take_changes(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<()>>;
 }
@@ -100,6 +112,9 @@ impl Backend for NoStore {
     fn default_list(&self) -> Option<String> {
         None
     }
+    fn default_calendar(&self) -> Option<String> {
+        None
+    }
     fn events(&self, _: NaiveDate, _: &[String]) -> Vec<CalendarEvent> {
         Vec::new()
     }
@@ -111,6 +126,9 @@ impl Backend for NoStore {
     }
     fn create_reminder(&self, _: &ReminderDraft, _: Option<&str>) -> Result<String, String> {
         Err("Reminders are not available on this system.".into())
+    }
+    fn create_event(&self, _: &EventDraft, _: Option<&str>) -> Result<String, String> {
+        Err("Calendar is not available on this system.".into())
     }
     fn take_changes(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<()>> {
         None
@@ -136,7 +154,7 @@ fn make_backend() -> Arc<dyn Backend> {
 }
 
 /// Whether this build can show the store at all: the settings tab and the
-/// Send to Reminders action exist only where it can.
+/// Send to Reminders and Send to Calendar actions exist only where it can.
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 
 /// Whether Send to Reminders is offered: the reminders switch is on and
@@ -145,6 +163,13 @@ pub const SUPPORTED: bool = cfg!(target_os = "macos");
 pub(crate) struct RemindersReady(pub bool);
 
 impl gpui::Global for RemindersReady {}
+
+/// Whether Send to Calendar is offered: the calendar switch is on and
+/// access is granted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CalendarReady(pub bool);
+
+impl gpui::Global for CalendarReady {}
 
 /// The workspace's view of the store: the selected day's events, every
 /// dated reminder, the calendars and lists for settings, and the line of
@@ -163,6 +188,8 @@ pub(crate) struct Agenda {
     pub lists: Vec<Collection>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub store_default_list: Option<String>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub store_default_calendar: Option<String>,
     /// A failed tick or send, or a send that left the line: shown in the
     /// note banner until dismissed or the day changes.
     pub notice: Option<String>,
@@ -280,6 +307,12 @@ impl Workspace {
             return;
         }
         self.agenda.notice = None;
+        self.fetch_day_events(cx);
+    }
+
+    /// Fetch the selected day's events, keeping the ones shown until the
+    /// answer lands.
+    fn fetch_day_events(&mut self, cx: &mut Context<Self>) {
         let backend = self.agenda_backend(cx);
         let hidden = self.settings.hidden_calendars.clone();
         let day = self.selected_day;
@@ -309,6 +342,9 @@ impl Workspace {
         let ready =
             self.settings.show_reminders && self.agenda.access(Kind::Reminders) == Access::On;
         cx.set_global(RemindersReady(ready));
+        let ready =
+            self.settings.show_calendar_events && self.agenda.access(Kind::Events) == Access::On;
+        cx.set_global(CalendarReady(ready));
     }
 
     /// What the day view lists under the masthead: the events and reminders
@@ -403,11 +439,8 @@ impl Workspace {
                         ws.agenda.notice = Some(format!("Couldn't send to Reminders: {e}"));
                     }
                     Ok(_) => {
-                        let current = ws.note_editor.as_ref().map(|e| e.entity_id());
-                        let removed = editor
-                            .upgrade()
-                            .filter(|e| Some(e.entity_id()) == current)
-                            .is_some_and(|e| e.update(cx, |ed, cx| ed.remove_sent_block(&draft, cx)));
+                        let removed =
+                            ws.remove_sent(&editor, &draft.block, draft.block_range.start, cx);
                         if !removed {
                             ws.agenda.notice = Some(
                                 "Sent to Reminders; the task line had changed, so it was left in the note."
@@ -420,6 +453,70 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Send the timed line on `line_idx` of the open note to Calendar as an
+    /// event, then take its block out of the note as one undoable edit. The
+    /// note is touched only once the store has saved the event.
+    pub(crate) fn send_to_calendar(&mut self, line_idx: usize, cx: &mut Context<Self>) {
+        if !cx.try_global::<CalendarReady>().is_some_and(|r| r.0) {
+            return;
+        }
+        let Some(editor) = self.note_editor.clone() else {
+            return;
+        };
+        let note_day = matches!(self.view, PaneView::Day).then_some(self.selected_day);
+        let Some(draft) = event_draft(editor.read(cx).doc(), line_idx, note_day) else {
+            return;
+        };
+        self.agenda.notice = None;
+        let backend = self.agenda_backend(cx);
+        let calendar = self.settings.default_event_calendar.clone();
+        let save = {
+            let draft = draft.clone();
+            cx.background_executor()
+                .spawn(async move { backend.create_event(&draft, calendar.as_deref()) })
+        };
+        let editor = editor.downgrade();
+        cx.spawn(async move |this, cx| {
+            let saved = save.await;
+            let _ = this.update(cx, |ws, cx| {
+                match saved {
+                    Err(e) => {
+                        ws.agenda.notice = Some(format!("Couldn't send to Calendar: {e}"));
+                    }
+                    Ok(_) => {
+                        ws.fetch_day_events(cx);
+                        let removed =
+                            ws.remove_sent(&editor, &draft.block, draft.block_range.start, cx);
+                        if !removed {
+                            ws.agenda.notice = Some(
+                                "Sent to Calendar; the line had changed, so it was left in the note."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Take a sent block out of `editor` when it is still the open note's
+    /// editor; `false` when the note was left alone.
+    fn remove_sent(
+        &mut self,
+        editor: &WeakEntity<NoteEditor>,
+        block: &str,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.note_editor.as_ref().map(|e| e.entity_id());
+        editor
+            .upgrade()
+            .filter(|e| Some(e.entity_id()) == current)
+            .is_some_and(|e| e.update(cx, |ed, cx| ed.remove_sent_block(block, at, cx)))
     }
 
     /// Turn a switch on or off. On asks the OS first when it has not been
@@ -497,6 +594,19 @@ impl Workspace {
         cx.notify();
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_default_event_calendar(
+        &mut self,
+        id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.default_event_calendar = id;
+        if let Err(e) = self.settings.save() {
+            eprintln!("kairn: failed to save settings: {e}");
+        }
+        cx.notify();
+    }
+
     fn save_agenda_settings(&mut self, cx: &mut Context<Self>) {
         if let Err(e) = self.settings.save() {
             eprintln!("kairn: failed to save settings: {e}");
@@ -515,10 +625,13 @@ impl Workspace {
                 backend.access(Kind::Events),
                 backend.access(Kind::Reminders),
             ];
-            let calendars = if access[0] == Access::On {
-                sorted(backend.collections(Kind::Events))
+            let (calendars, default_calendar) = if access[0] == Access::On {
+                (
+                    sorted(backend.collections(Kind::Events)),
+                    backend.default_calendar(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             let (lists, default) = if access[1] == Access::On {
                 (
@@ -528,13 +641,14 @@ impl Workspace {
             } else {
                 (Vec::new(), None)
             };
-            (access, calendars, lists, default)
+            (access, calendars, default_calendar, lists, default)
         });
         cx.spawn(async move |this, cx| {
-            let (access, calendars, lists, default) = fetch.await;
+            let (access, calendars, default_calendar, lists, default) = fetch.await;
             let _ = this.update(cx, |ws, cx| {
                 ws.agenda.access = [Some(access[0]), Some(access[1])];
                 ws.agenda.calendars = calendars;
+                ws.agenda.store_default_calendar = default_calendar;
                 ws.agenda.lists = lists;
                 ws.agenda.store_default_list = default;
                 ws.sync_reminders_ready(cx);
@@ -611,6 +725,16 @@ pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Where a new item goes: `wanted` when it is still among the `writable`
+/// collections' ids, else `None`, which means the store's default.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn chosen_collection<'a>(
+    wanted: Option<&'a str>,
+    writable: &[String],
+) -> Option<&'a str> {
+    wanted.filter(|id| writable.iter().any(|w| w == id))
+}
+
 /// A `#RRGGBB` colour, or `None` when it does not parse.
 pub(crate) fn hex_color(hex: &str) -> Option<Hsla> {
     let digits = hex.strip_prefix('#')?;
@@ -675,8 +799,8 @@ pub(crate) fn normalized_end(
 #[cfg(debug_assertions)]
 mod fixture {
     //! A store read from a JSON file, for running the app with known events
-    //! and reminders and no OS prompts. Ticks and new reminders change the
-    //! in-memory copy only. Debug builds only.
+    //! and reminders and no OS prompts. Ticks, new reminders and new events
+    //! change the in-memory copy only. Debug builds only.
 
     use std::collections::HashMap;
     use std::path::Path;
@@ -685,8 +809,8 @@ mod fixture {
     use parking_lot::Mutex;
     use serde_json::Value;
 
-    use super::{Access, Backend, Collection, Kind};
-    use kairn_core::agenda::{CalendarEvent, Reminder, ReminderDraft};
+    use super::{Access, Backend, Collection, Kind, chosen_collection};
+    use kairn_core::agenda::{CalendarEvent, EventDraft, Reminder, ReminderDraft};
 
     /// Each collection's colour, by id.
     fn colors_by_id(items: &[Collection]) -> HashMap<String, String> {
@@ -699,7 +823,7 @@ mod fixture {
     pub(super) struct FixtureStore {
         calendars: Vec<Collection>,
         lists: Vec<Collection>,
-        events: Vec<CalendarEvent>,
+        events: Mutex<Vec<CalendarEvent>>,
         reminders: Mutex<Vec<Reminder>>,
         next_id: Mutex<u64>,
         changes_tx: futures::channel::mpsc::UnboundedSender<()>,
@@ -716,6 +840,7 @@ mod fixture {
                 title: c["title"].as_str().unwrap_or_default().to_string(),
                 account: c["account"].as_str().unwrap_or("On My Mac").to_string(),
                 color: c["color"].as_str().unwrap_or("#8F8F8F").to_string(),
+                writable: c["writable"].as_bool().unwrap_or(true),
             })
             .collect()
     }
@@ -774,7 +899,7 @@ mod fixture {
             Ok(Self {
                 calendars,
                 lists,
-                events,
+                events: Mutex::new(events),
                 reminders: Mutex::new(reminders),
                 next_id: Mutex::new(0),
                 changes_tx,
@@ -799,8 +924,15 @@ mod fixture {
         fn default_list(&self) -> Option<String> {
             self.lists.first().map(|l| l.id.clone())
         }
+        fn default_calendar(&self) -> Option<String> {
+            self.calendars
+                .iter()
+                .find(|c| c.writable)
+                .map(|c| c.id.clone())
+        }
         fn events(&self, day: NaiveDate, hidden: &[String]) -> Vec<CalendarEvent> {
             self.events
+                .lock()
                 .iter()
                 .filter(|e| !hidden.contains(&e.calendar_id) && e.overlaps(day))
                 .cloned()
@@ -865,6 +997,49 @@ mod fixture {
             let _ = self.changes_tx.unbounded_send(());
             Ok(id)
         }
+        fn create_event(
+            &self,
+            draft: &EventDraft,
+            calendar: Option<&str>,
+        ) -> Result<String, String> {
+            if draft.title.contains("[fail]") {
+                return Err("The fixture refused this event.".into());
+            }
+            let writable: Vec<String> = self
+                .calendars
+                .iter()
+                .filter(|c| c.writable)
+                .map(|c| c.id.clone())
+                .collect();
+            let calendar_id = chosen_collection(calendar, &writable)
+                .map(str::to_string)
+                .or_else(|| self.default_calendar())
+                .ok_or_else(|| "There is no calendar to save into.".to_string())?;
+            let color = colors_by_id(&self.calendars)
+                .get(&calendar_id)
+                .cloned()
+                .unwrap_or_default();
+            let id = {
+                let mut n = self.next_id.lock();
+                *n += 1;
+                format!("created-event-{n}")
+            };
+            self.events.lock().push(CalendarEvent {
+                id: id.clone(),
+                title: draft.title.clone(),
+                start: draft.start,
+                end: draft.end,
+                all_day: false,
+                color,
+                calendar_id,
+            });
+            eprintln!(
+                "kairn: fixture event {id}: {:?} {} to {} notes {:?}",
+                draft.title, draft.start, draft.end, draft.notes
+            );
+            let _ = self.changes_tx.unbounded_send(());
+            Ok(id)
+        }
         fn take_changes(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<()>> {
             self.changes_rx.lock().take()
         }
@@ -918,6 +1093,16 @@ mod tests {
         let midnight = d(14).and_time(NaiveTime::MIN);
         assert_eq!(normalized_end(start, midnight, true), midnight);
         assert_eq!(normalized_end(start, late, false), late);
+    }
+
+    #[test]
+    fn a_new_item_goes_to_the_chosen_collection_only_while_it_is_writable() {
+        let writable = vec!["home".to_string(), "work".to_string()];
+        assert_eq!(chosen_collection(Some("work"), &writable), Some("work"));
+        // Gone, read-only (not among the writable) or unset: the default.
+        assert_eq!(chosen_collection(Some("holidays"), &writable), None);
+        assert_eq!(chosen_collection(None, &writable), None);
+        assert_eq!(chosen_collection(Some("work"), &[]), None);
     }
 
     #[test]
