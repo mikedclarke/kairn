@@ -12,6 +12,10 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 
 <!-- New user-visible capabilities. -->
 
+- On the Mac, the day's Apple Calendar events show above the daily note and in the sidebar timeline.
+- On the Mac, Apple Reminders due on a day show on that day and can be ticked off from Kairn.
+- On the Mac, Send to Reminders turns a task in a note into an Apple reminder with its date and time.
+
 ## Improved
 
 <!-- Refinements to existing workflows, reliability, performance, or UX. -->
