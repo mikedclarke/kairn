@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Kairn shows your calendar events on the days they happen.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Kairn shows your reminders on their days and can create reminders from your tasks.</string>
+</dict>
+</plist>

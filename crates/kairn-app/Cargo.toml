@@ -79,6 +79,9 @@ main = false
 
 [package.metadata.packager.macos]
 minimum-system-version = "15.0"
+# Merged into the generated Info.plist: the Calendar and Reminders usage
+# strings macOS shows when Kairn asks for access.
+info-plist-path = "macos/Info.plist"
 
 [package.metadata.packager.deb]
 # The Debian package name (defaults to the main binary "kairn-app"; the product

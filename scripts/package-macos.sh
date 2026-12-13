@@ -47,7 +47,12 @@ if [ "$SIGN" = "1" ]; then
         [ "$(basename "$f")" = "kairn-app" ] && continue
         codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$f"
     done < <(find "$APP/Contents/MacOS" -type f)
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+    # The entitlements go on the bundle seal only: they belong to the app's
+    # main executable (Calendar and Reminders access under the hardened
+    # runtime), not to the helper binaries signed above.
+    codesign --force --options runtime --timestamp \
+        --entitlements crates/kairn-app/macos/Kairn.entitlements \
+        --sign "$SIGN_IDENTITY" "$APP"
     codesign --verify --deep --strict --verbose=2 "$APP"
     codesign -dvvv "$APP" 2>&1 | grep -E 'Authority|flags' | head -3
 fi
