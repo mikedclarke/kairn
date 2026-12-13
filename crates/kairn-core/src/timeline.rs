@@ -35,23 +35,35 @@ pub fn time_blocks(text: &str) -> Vec<TimeBlock> {
             Line::Bullet { spans } | Line::Text { spans } => spans,
             _ => continue,
         };
-        let mut found: Option<(usize, Range<usize>, NaiveTime, Option<NaiveTime>)> = None;
-        for (i, (kind, text)) in spans.iter().enumerate() {
-            if !searchable(*kind) {
-                continue;
-            }
-            if let Some((range, start, end)) = find_time(text) {
-                found = Some((i, range, start, end));
-                break;
-            }
+        let (label, Some((start, end))) = label_and_time(spans) else { continue };
+        blocks.push(TimeBlock { start, end, label, line_idx, line: line.to_string() });
+    }
+    blocks.sort_by_key(|b| b.start);
+    blocks
+}
+
+/// A line's visible text with its first time token, `>date` refs and
+/// `@done(...)`-style bookkeeping taken out, plus that time token's start
+/// and optional end. The label is what a timeline pill or a reminder title
+/// shows; the time is `None` when the line carries none.
+pub(crate) fn label_and_time(spans: &[parse::Span]) -> (String, Option<(NaiveTime, Option<NaiveTime>)>) {
+    let mut found: Option<(usize, Range<usize>, NaiveTime, Option<NaiveTime>)> = None;
+    for (i, (kind, text)) in spans.iter().enumerate() {
+        if !searchable(*kind) {
+            continue;
         }
-        let Some((span_ix, token, start, end)) = found else { continue };
-        let mut label = String::new();
-        for (i, (kind, text)) in spans.iter().enumerate() {
-            if !keep_in_label(kind, text) {
-                continue;
-            }
-            if i == span_ix {
+        if let Some((range, start, end)) = find_time(text) {
+            found = Some((i, range, start, end));
+            break;
+        }
+    }
+    let mut label = String::new();
+    for (i, (kind, text)) in spans.iter().enumerate() {
+        if !keep_in_label(kind, text) {
+            continue;
+        }
+        match &found {
+            Some((span_ix, token, _, _)) if i == *span_ix => {
                 // The token goes, and so does the connective it hung from:
                 // "call simon at 14:00" reads "call simon". The connective
                 // is trimmed off the label built so far because the token
@@ -61,15 +73,11 @@ pub fn time_blocks(text: &str) -> Vec<TimeBlock> {
                 let kept = strip_connective(label.trim_end()).len();
                 label.truncate(kept);
                 label.push_str(&text[token.end..]);
-            } else {
-                label.push_str(text);
             }
+            _ => label.push_str(text),
         }
-        let label = clean_label(&label);
-        blocks.push(TimeBlock { start, end, label, line_idx, line: line.to_string() });
     }
-    blocks.sort_by_key(|b| b.start);
-    blocks
+    (clean_label(&label), found.map(|(_, _, start, end)| (start, end)))
 }
 
 /// `line` with its time token rewritten to say `start` (and `end`, when

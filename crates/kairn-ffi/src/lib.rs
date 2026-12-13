@@ -28,6 +28,7 @@
 //! across the FFI (native `usize` is 64-bit on every iOS device, so the cast is
 //! lossless).
 
+pub mod agenda;
 pub mod blocks;
 pub mod buffer;
 pub mod merge;

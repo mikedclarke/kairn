@@ -16,6 +16,7 @@
 //! bracketed.
 
 pub mod activity;
+pub mod agenda;
 mod atomic_file;
 pub mod blocks;
 pub mod buffer;
@@ -35,6 +36,7 @@ pub mod vault;
 pub mod write;
 
 pub use activity::*;
+pub use agenda::*;
 pub use blocks::*;
 pub use buffer::*;
 pub use document::*;

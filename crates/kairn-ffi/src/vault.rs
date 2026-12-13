@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, NaiveDate};
 
 /// A calendar date crossing the FFI, avoiding stringly-typed dates.
-#[derive(Clone, Copy, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct FfiDate {
     pub year: i32,
     pub month: u32,
