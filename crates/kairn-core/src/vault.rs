@@ -546,14 +546,21 @@ pub fn fuzzy_score(needle: &str, haystack: &str) -> Option<i64> {
     Some(score)
 }
 
-/// A day typed as a search query: ISO (`2026-08-12`) or a human month-day
-/// like `aug 12`, `12 Aug`, or `August 12 2027`; a missing year means this
-/// year. `None` when the query isn't date-shaped.
+/// A day typed as a search query: `today`, `tomorrow`, `yesterday`, ISO
+/// (`2026-08-12`), or a human month-day like `aug 12`, `12 Aug`, or
+/// `August 12 2027`; a missing year means this year. `None` when the query
+/// isn't date-shaped.
 pub fn parse_day_query(query: &str, today: NaiveDate) -> Option<NaiveDate> {
     const FORMATS: [&str; 4] = ["%d %b %Y", "%b %d %Y", "%d %B %Y", "%B %d %Y"];
     let q = query.trim();
     if q.is_empty() {
         return None;
+    }
+    match q.to_lowercase().as_str() {
+        "today" => return Some(today),
+        "tomorrow" => return today.succ_opt(),
+        "yesterday" => return today.pred_opt(),
+        _ => {}
     }
     if let Ok(date) = NaiveDate::parse_from_str(q, "%Y-%m-%d") {
         return Some(date);
@@ -859,6 +866,9 @@ mod tests {
         assert_eq!(parse_day_query("aug 12", today), Some(d(2026, 8, 12)));
         assert_eq!(parse_day_query("12 Aug", today), Some(d(2026, 8, 12)));
         assert_eq!(parse_day_query("August 12 2027", today), Some(d(2027, 8, 12)));
+        assert_eq!(parse_day_query("today", today), Some(d(2026, 8, 7)));
+        assert_eq!(parse_day_query("Tomorrow", today), Some(d(2026, 8, 8)));
+        assert_eq!(parse_day_query(" yesterday ", today), Some(d(2026, 8, 6)));
         assert_eq!(parse_day_query("kairn", today), None);
         assert_eq!(parse_day_query("", today), None);
     }

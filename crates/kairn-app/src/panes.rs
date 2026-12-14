@@ -527,6 +527,12 @@ impl Workspace {
         } else {
             note_frame(t, writing, masthead, badge, subline)
         };
+        if let Some(list) = self.render_day_agenda(t, cx) {
+            note = note.child(list);
+        }
+        if let Some(banner) = self.render_agenda_notice(t, cx) {
+            note = note.child(banner);
+        }
         if let Some(banner) = self.render_save_error(t, cx) {
             note = note.child(banner);
         }
@@ -749,6 +755,164 @@ impl Workspace {
         }
 
         body.into_any_element()
+    }
+
+    /// The day's calendar events and reminders between the masthead and
+    /// the note: a colour bar (events) or tick box (reminders), the time in
+    /// a fixed column, the title, and a rule under the list. Nothing at all
+    /// when there is nothing to show.
+    fn render_day_agenda(&self, t: &KairnTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (events, reminders) = self.agenda_for_day();
+        if events.is_empty() && reminders.is_empty() {
+            return None;
+        }
+        let day = self.selected_day;
+        let row_h = t.ui_px(24.);
+        let gap = t.ui_px(8.);
+        // Wide enough for an overdue date ("10 Dec") as well as "09:30".
+        let time_w = t.ui_px(46.);
+        // The colour bar and the tick box share one slot, so times and
+        // titles line up down the list.
+        let mark_slot = || {
+            div()
+                .w(t.ui_px(13.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+        };
+        let grey = t.faint;
+        let row = |id: ElementId| {
+            h_flex()
+                .id(id)
+                .h(row_h)
+                .gap(gap)
+                .items_center()
+                .min_w(px(0.))
+        };
+        let time_cell = |text: String, color: gpui::Hsla| {
+            div()
+                .w(time_w)
+                .flex_none()
+                .font_family(t.mono_font.clone())
+                .text_size(t.ui_px(11.))
+                .text_color(color)
+                .child(text)
+        };
+        let title_cell = |text: String| {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text)
+        };
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .when_some(t.ui_font.clone(), |d, f| d.font_family(f))
+            .text_size(t.ui_px(13.))
+            .text_color(t.text)
+            .line_height(relative(1.3));
+        let hover_bg = t.hover;
+        for (i, event) in events.iter().enumerate() {
+            let color = crate::agenda_source::hex_color(&event.color).unwrap_or(grey);
+            let time = event
+                .shown_time(day)
+                .map(|time| time.format("%H:%M").to_string())
+                .unwrap_or_default();
+            list = list.child(
+                row(ElementId::NamedInteger("agenda-event".into(), i as u64))
+                    .px(px(4.))
+                    .mx(px(-4.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(
+                        mark_slot().child(
+                            div()
+                                .w(t.ui_px(3.))
+                                .h(t.ui_px(14.))
+                                .rounded(px(1.5))
+                                .bg(color),
+                        ),
+                    )
+                    .child(time_cell(time, t.dim))
+                    .child(title_cell(event.title.clone()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_agenda_timeline(cx))),
+            );
+        }
+        for (i, item) in reminders.iter().enumerate() {
+            let r = &item.reminder;
+            let color = crate::agenda_source::hex_color(&r.color).unwrap_or(grey);
+            let (time, time_color) = if item.overdue {
+                (r.due_date.format("%-d %b").to_string(), t.amber)
+            } else {
+                (
+                    r.due_time
+                        .map(|time| time.format("%H:%M").to_string())
+                        .unwrap_or_default(),
+                    t.dim,
+                )
+            };
+            let id = r.id.clone();
+            let done = r.completed;
+            list = list.child(
+                row(ElementId::NamedInteger("agenda-reminder".into(), i as u64))
+                    .px(px(4.))
+                    .mx(px(-4.))
+                    .child(
+                        mark_slot().child(
+                            tick_box(t, color, done)
+                                .id(ElementId::NamedInteger("agenda-tick".into(), i as u64))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_reminder(&id, cx);
+                                })),
+                        ),
+                    )
+                    .child(time_cell(time, time_color))
+                    .child(
+                        title_cell(r.title.clone())
+                            .when(done, |d| d.text_color(t.faint).line_through()),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .child(list)
+                .child(div().mt(px(6.)).mb(px(8.)).h(px(1.)).bg(t.border))
+                .into_any_element(),
+        )
+    }
+
+    /// The last failed tick or send (or a send that left its line), in the
+    /// save-error banner's style; a click dismisses it.
+    fn render_agenda_notice(&self, t: &KairnTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.agenda.notice.clone()?;
+        Some(
+            div()
+                .id("agenda-notice")
+                .mb(px(10.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.amber.opacity(0.5))
+                .bg(t.amber.opacity(0.08))
+                .text_size(t.ui_px(12.))
+                .text_color(t.text)
+                .cursor_pointer()
+                .child(notice)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.agenda.notice = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_save_error(
@@ -1058,6 +1222,31 @@ fn note_frame(
                 .child(subline),
         )
         .child(div().my(px(8.)).h(px(1.)).bg(t.border))
+}
+
+/// A reminder's round tick box in its list's colour: a ring when open,
+/// filled with a tick when done.
+pub(crate) fn tick_box(t: &KairnTheme, color: gpui::Hsla, done: bool) -> gpui::Div {
+    let size = t.ui_px(13.);
+    div()
+        .size(size)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(color)
+        .when(done, |d| {
+            d.bg(color).child(
+                div()
+                    .text_size(t.ui_px(9.))
+                    .line_height(relative(1.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(t.bg)
+                    .child("✓"),
+            )
+        })
 }
 
 /// The pane scaffold without the masthead: padding and measure only, for

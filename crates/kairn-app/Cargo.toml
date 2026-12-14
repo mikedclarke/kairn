@@ -39,6 +39,48 @@ ureq = "2"
 # permission prompt.
 trash = "5"
 
+# Apple Calendar and Reminders through EventKit, on the Objective-C stack gpui
+# already links (same objc2 / objc2-foundation / block2 versions).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSCalendar",
+    "NSDate",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSPredicate",
+    "NSString",
+    "NSTimeZone",
+] }
+objc2-event-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-graphics",
+    "EKAlarm",
+    "EKCalendar",
+    "EKCalendarItem",
+    "EKError",
+    "EKEvent",
+    "EKEventStore",
+    "EKObject",
+    "EKParticipant",
+    "EKReminder",
+    "EKSource",
+    "EKTypes",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGColor",
+    "CGColorSpace",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["test-support"] }
 tempfile = "3"
@@ -79,6 +121,9 @@ main = false
 
 [package.metadata.packager.macos]
 minimum-system-version = "15.0"
+# Merged into the generated Info.plist: the Calendar and Reminders usage
+# strings macOS shows when Kairn asks for access.
+info-plist-path = "macos/Info.plist"
 
 [package.metadata.packager.deb]
 # The Debian package name (defaults to the main binary "kairn-app"; the product

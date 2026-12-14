@@ -1,3 +1,6 @@
+mod agenda_source;
+#[cfg(target_os = "macos")]
+mod apple_eventkit;
 mod chrome;
 mod cli_install;
 mod history;

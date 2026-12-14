@@ -26,15 +26,28 @@ enum Tab {
     Theme,
     Templates,
     Ssh,
+    /// Apple Calendar and Reminders: macOS only, where the store exists.
+    #[cfg(target_os = "macos")]
+    Calendar,
     Keybinds,
 }
 
 impl Tab {
+    #[cfg(not(target_os = "macos"))]
     const ALL: [(Tab, &'static str); 5] = [
         (Tab::General, "General"),
         (Tab::Theme, "Appearance"),
         (Tab::Templates, "Templates"),
         (Tab::Ssh, "SSH hosts"),
+        (Tab::Keybinds, "Keybinds"),
+    ];
+    #[cfg(target_os = "macos")]
+    const ALL: [(Tab, &'static str); 6] = [
+        (Tab::General, "General"),
+        (Tab::Theme, "Appearance"),
+        (Tab::Templates, "Templates"),
+        (Tab::Ssh, "SSH hosts"),
+        (Tab::Calendar, "Calendar & Reminders"),
         (Tab::Keybinds, "Keybinds"),
     ];
 }
@@ -897,6 +910,277 @@ impl SettingsEditor {
         )
     }
 
+    /// The Calendar & Reminders tab: a switch per kind (turning one on is
+    /// the only time Kairn asks macOS for access), the calendars and lists
+    /// by account with a switch each, and where Send to Calendar and Send to
+    /// Reminders save.
+    /// These save as they change, like the sidebar switches.
+    #[cfg(target_os = "macos")]
+    fn render_calendar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::agenda_source::{Access, Collection, Kind};
+        use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+        use gpui_component::switch::Switch;
+
+        let Some(ws) = self.workspace.upgrade() else {
+            return div();
+        };
+        let (settings, agenda_access, calendars, lists, store_default, store_default_calendar) = {
+            let ws = ws.read(cx);
+            (
+                ws.settings.clone(),
+                [
+                    ws.agenda.access(Kind::Events),
+                    ws.agenda.access(Kind::Reminders),
+                ],
+                ws.agenda.calendars.clone(),
+                ws.agenda.lists.clone(),
+                ws.agenda.store_default_list.clone(),
+                ws.agenda.store_default_calendar.clone(),
+            )
+        };
+        let weak = self.workspace.clone();
+        let note = |text: &'static str| div().text_size(px(11.)).opacity(0.55).child(text);
+
+        let main_switch = |id: &'static str, label: &'static str, kind: Kind, on: bool| {
+            let weak = weak.clone();
+            Switch::new(id)
+                .checked(on)
+                .label(label)
+                .on_click(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = weak.update(cx, |ws, cx| ws.set_agenda_switch(kind, checked, cx));
+                })
+        };
+        let refused = |kind: Kind| {
+            let pane = match kind {
+                Kind::Events => "Privacy_Calendars",
+                Kind::Reminders => "Privacy_Reminders",
+            };
+            v_flex()
+                .gap_2()
+                .child(note(
+                    "Kairn does not have access. Allow it in System Settings, Privacy & Security.",
+                ))
+                .child(
+                    Button::new(match kind {
+                        Kind::Events => "calendar-open-privacy",
+                        Kind::Reminders => "reminders-open-privacy",
+                    })
+                    .outline()
+                    .label("Open System Settings")
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&format!(
+                            "x-apple.systempreferences:com.apple.preference.security?{pane}"
+                        ));
+                    }),
+                )
+        };
+        let collection_switches = |kind: Kind, items: &[Collection], hidden: &[String]| {
+            let mut col = v_flex().gap_1().pl(px(4.));
+            let mut account: Option<&str> = None;
+            for (i, item) in items.iter().enumerate() {
+                if account != Some(item.account.as_str()) {
+                    account = Some(item.account.as_str());
+                    col = col.child(
+                        div()
+                            .mt(px(6.))
+                            .text_size(px(11.))
+                            .opacity(0.55)
+                            .child(item.account.clone()),
+                    );
+                }
+                let weak = weak.clone();
+                let id = item.id.clone();
+                let dot = crate::agenda_source::hex_color(&item.color)
+                    .unwrap_or(gpui::hsla(0., 0., 0.56, 1.));
+                col = col.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Switch::new((
+                                match kind {
+                                    Kind::Events => "calendar-show",
+                                    Kind::Reminders => "list-show",
+                                },
+                                i,
+                            ))
+                            .checked(!hidden.contains(&item.id))
+                            .on_click(move |checked, _, cx| {
+                                let hide = !*checked;
+                                let _ = weak.update(cx, |ws, cx| {
+                                    ws.set_collection_hidden(kind, &id, hide, cx)
+                                });
+                            }),
+                        )
+                        .child(div().size(px(8.)).rounded_full().bg(dot))
+                        .child(div().text_size(px(12.5)).child(item.title.clone())),
+                );
+            }
+            col
+        };
+
+        let mut page = v_flex()
+            .gap_2()
+            .w_full()
+            .child(Self::section("Calendar"))
+            .child(main_switch(
+                "calendar-switch",
+                "Show calendar events",
+                Kind::Events,
+                settings.show_calendar_events,
+            ))
+            .child(note(
+                "Events show above the day's note and in the sidebar timeline. Send a timed line to Calendar from a note.",
+            ));
+        if agenda_access[0] == Access::NoAccess {
+            page = page.child(refused(Kind::Events));
+        } else if settings.show_calendar_events {
+            let writable: Vec<Collection> =
+                calendars.iter().filter(|c| c.writable).cloned().collect();
+            let chosen = settings
+                .default_event_calendar
+                .as_ref()
+                .and_then(|id| writable.iter().find(|c| &c.id == id));
+            let current = chosen
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "Default calendar".to_string());
+            let chosen_id = chosen.map(|c| c.id.clone());
+            let default_name = store_default_calendar
+                .as_ref()
+                .and_then(|id| calendars.iter().find(|c| &c.id == id))
+                .map(|c| format!("Default calendar ({})", c.title))
+                .unwrap_or_else(|| "Default calendar".to_string());
+            let menu_weak = weak.clone();
+            page = page
+                .child(collection_switches(
+                    Kind::Events,
+                    &calendars,
+                    &settings.hidden_calendars,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_size(px(12.5)).child("New events go to"))
+                        .child(
+                            Button::new("calendar-default-calendar")
+                                .outline()
+                                .label(current)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let weak = menu_weak.clone();
+                                    let mut menu = menu.item(
+                                        PopupMenuItem::new(default_name.clone())
+                                            .checked(chosen_id.is_none())
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak.update(cx, |ws, cx| {
+                                                    ws.set_default_event_calendar(None, cx)
+                                                });
+                                            }),
+                                    );
+                                    for calendar in &writable {
+                                        let weak = menu_weak.clone();
+                                        let id = calendar.id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(calendar.title.clone())
+                                                .checked(
+                                                    chosen_id.as_deref()
+                                                        == Some(calendar.id.as_str()),
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    let id = id.clone();
+                                                    let _ = weak.update(cx, |ws, cx| {
+                                                        ws.set_default_event_calendar(Some(id), cx)
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                );
+        }
+
+        page = page
+            .child(Self::section("Reminders"))
+            .child(main_switch(
+                "reminders-switch",
+                "Show reminders",
+                Kind::Reminders,
+                settings.show_reminders,
+            ))
+            .child(note(
+                "Reminders show on the day they are due, with overdue ones on today. \
+                 Tick them off here, or send a task to Reminders from a note.",
+            ));
+        if agenda_access[1] == Access::NoAccess {
+            page = page.child(refused(Kind::Reminders));
+        } else if settings.show_reminders {
+            let chosen = settings
+                .default_reminder_list
+                .as_ref()
+                .and_then(|id| lists.iter().find(|l| &l.id == id));
+            let current = chosen
+                .map(|l| l.title.clone())
+                .unwrap_or_else(|| "Default list".to_string());
+            let menu_lists = lists.clone();
+            let menu_weak = weak.clone();
+            let chosen_id = chosen.map(|l| l.id.clone());
+            let default_name = store_default
+                .as_ref()
+                .and_then(|id| lists.iter().find(|l| &l.id == id))
+                .map(|l| format!("Default list ({})", l.title))
+                .unwrap_or_else(|| "Default list".to_string());
+            page = page
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_size(px(12.5)).child("New reminders go to"))
+                        .child(
+                            Button::new("reminders-default-list")
+                                .outline()
+                                .label(current)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let weak = menu_weak.clone();
+                                    let mut menu = menu.item(
+                                        PopupMenuItem::new(default_name.clone())
+                                            .checked(chosen_id.is_none())
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak.update(cx, |ws, cx| {
+                                                    ws.set_default_reminder_list(None, cx)
+                                                });
+                                            }),
+                                    );
+                                    for list in &menu_lists {
+                                        let weak = menu_weak.clone();
+                                        let id = list.id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(list.title.clone())
+                                                .checked(
+                                                    chosen_id.as_deref() == Some(list.id.as_str()),
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    let id = id.clone();
+                                                    let _ = weak.update(cx, |ws, cx| {
+                                                        ws.set_default_reminder_list(Some(id), cx)
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                )
+                .child(collection_switches(
+                    Kind::Reminders,
+                    &lists,
+                    &settings.hidden_reminder_lists,
+                ));
+        }
+        page
+    }
+
     fn render_keybinds(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = cx.kairn().clone();
         let mut root = v_flex().gap_1().w_full();
@@ -1005,6 +1289,12 @@ impl Render for SettingsEditor {
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
+                        #[cfg(target_os = "macos")]
+                        if tab == Tab::Calendar {
+                            let _ = this
+                                .workspace
+                                .update(cx, |ws, cx| ws.load_agenda_collections(cx));
+                        }
                         cx.notify();
                     })),
             );
@@ -1035,6 +1325,12 @@ impl Render for SettingsEditor {
                 "Saved connections and their launch shortcuts.",
                 "settings-scroll-ssh",
             ),
+            #[cfg(target_os = "macos")]
+            Tab::Calendar => (
+                "Calendar & Reminders",
+                "Events and reminders from Apple's Calendar and Reminders, on their days.",
+                "settings-scroll-calendar",
+            ),
             Tab::Keybinds => (
                 "Keybinds",
                 "Everything the app answers to.",
@@ -1046,6 +1342,8 @@ impl Render for SettingsEditor {
             Tab::Theme => self.render_theme(cx),
             Tab::Templates => self.render_templates(cx),
             Tab::Ssh => self.render_ssh(cx),
+            #[cfg(target_os = "macos")]
+            Tab::Calendar => self.render_calendar(cx),
             Tab::Keybinds => self.render_keybinds(cx),
         };
 

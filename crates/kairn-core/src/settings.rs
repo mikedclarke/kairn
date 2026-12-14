@@ -127,6 +127,29 @@ pub struct Settings {
     /// `editor_font_size`. Unset means 13.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_font_size: Option<f32>,
+    /// Whether the day view lists the OS calendar's events (macOS only;
+    /// inert elsewhere). Only set once the OS granted access.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_calendar_events: bool,
+    /// Whether the day view lists the OS store's reminders (macOS only;
+    /// inert elsewhere). Only set once the OS granted access.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_reminders: bool,
+    /// Calendar identifiers switched off on this machine; calendars not
+    /// listed show, so a newly added calendar starts on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_calendars: Vec<String>,
+    /// Reminder list identifiers switched off on this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_reminder_lists: Vec<String>,
+    /// The list Send to Reminders saves into; unset (or a list that no
+    /// longer exists) means the store's default list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reminder_list: Option<String>,
+    /// The calendar Send to Calendar saves into; unset (or a calendar that
+    /// is gone or read-only) means the store's default calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_event_calendar: Option<String>,
     /// Set when the settings file existed but couldn't be parsed. While
     /// degraded, [`Settings::save`] refuses to run: auto-saving defaults
     /// over a corrupt file is how SSH hosts and the notes root get wiped.
@@ -141,6 +164,10 @@ fn default_theme() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_week_strip() -> String {
@@ -183,6 +210,12 @@ impl Default for Settings {
             mono_font: None,
             editor_font_size: Some(14.0),
             ui_font_size: Some(14.0),
+            show_calendar_events: false,
+            show_reminders: false,
+            hidden_calendars: Vec::new(),
+            hidden_reminder_lists: Vec::new(),
+            default_reminder_list: None,
+            default_event_calendar: None,
             degraded: false,
         }
     }
@@ -342,5 +375,52 @@ mod tests {
         assert!(!reloaded.degraded);
         assert_eq!(reloaded.theme, "light");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calendar_settings_default_off_and_round_trip() {
+        let dir = scratch("calendar");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // A file written before these settings existed loads with them off.
+        fs::write(&path, r#"{"theme":"light","ssh_hosts":[]}"#).unwrap();
+        let old = Settings::load_from(&path);
+        assert!(!old.degraded);
+        assert!(!old.show_calendar_events);
+        assert!(!old.show_reminders);
+        assert!(old.hidden_calendars.is_empty());
+        assert!(old.hidden_reminder_lists.is_empty());
+        assert_eq!(old.default_reminder_list, None);
+        assert_eq!(old.default_event_calendar, None);
+        // Left at their defaults they stay out of the file.
+        old.save_to(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for key in [
+            "show_calendar_events",
+            "show_reminders",
+            "hidden_calendars",
+            "hidden_reminder_lists",
+            "default_reminder_list",
+            "default_event_calendar",
+        ] {
+            assert!(!text.contains(key), "{key} written at its default");
+        }
+
+        let mut settings = old;
+        settings.show_calendar_events = true;
+        settings.show_reminders = true;
+        settings.hidden_calendars = vec!["cal-a".into()];
+        settings.hidden_reminder_lists = vec!["list-b".into()];
+        settings.default_reminder_list = Some("list-c".into());
+        settings.default_event_calendar = Some("cal-d".into());
+        settings.save_to(&path).unwrap();
+        let reloaded = Settings::load_from(&path);
+        assert!(reloaded.show_calendar_events);
+        assert!(reloaded.show_reminders);
+        assert_eq!(reloaded.hidden_calendars, ["cal-a"]);
+        assert_eq!(reloaded.hidden_reminder_lists, ["list-b"]);
+        assert_eq!(reloaded.default_reminder_list.as_deref(), Some("list-c"));
+        assert_eq!(reloaded.default_event_calendar.as_deref(), Some("cal-d"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

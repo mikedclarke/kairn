@@ -176,7 +176,8 @@ button does; for another day, use `kairn add --date`.")]
 Append TEXT to a note as-is: no task marker is added (that is `kairn add`).
 NOTE resolves like `kairn note`: a title, ISO date, period, or
 today/tomorrow/yesterday. A daily note that doesn't exist yet is created
-(from the daily template when configured); a regular note must already
+(from the daily template when configured), and so is a period note
+(2026-W32, 2026-08), which starts empty; a regular note must already
 exist.
 
 With --section, the text lands at the end of the named section instead of
@@ -245,8 +246,10 @@ and case are ignored, so \"seat\" finds `### ==Seat==`. The change is one of:
 
 With --create, a missing heading is added: HEADING verbatim when it brings
 its own `#` marks, as a `## ` heading otherwise, placed --before or --after
-a named heading, else at the end of the note. Exit 3 when the heading is
-missing without --create, or when the --before/--after heading is missing.
+a named heading, else at the end of the note. --create also starts a
+daily or period note (2026-W32, 2026-08) that doesn't exist yet. Exit 3
+when the heading is missing without --create, or when the --before/--after
+heading is missing.
 Blank lines and rules after the block belong to the boundary and are kept.")]
     Section {
         /// Note title, ISO date, period, or today/tomorrow/yesterday
@@ -510,11 +513,14 @@ fn task_text(line: &str) -> &str {
     }
 }
 
-/// Where a NOTE argument points: a day (which may not have a note yet) or
-/// an existing note file.
+/// Where a NOTE argument points: a day or a period (either may not have a
+/// note yet) or an existing note file.
 enum Target {
     Day(NaiveDate),
     Note(PathBuf),
+    /// A week, month, quarter, or year with no note yet, and the path its
+    /// note would be written to.
+    Period(PathBuf),
 }
 
 /// Resolve a NOTE argument the way `kairn note` reads titles — wiki-link
@@ -531,20 +537,25 @@ fn resolve_target(root: &Path, arg: &str) -> Result<Target, Failure> {
     match resolve_wiki_target(root, arg) {
         WikiTarget::Day(date) => Ok(Target::Day(date)),
         WikiTarget::Note(path) => Ok(Target::Note(path)),
-        WikiTarget::Missing(_) => {
-            let mut failure = Failure::new(EXIT_NOT_FOUND, format!("no note called {arg:?}"));
-            let near: Vec<String> = search_notes(root, arg, 4)
-                .into_iter()
-                .filter(|hit| hit.snippet.is_none())
-                .map(|hit| hit.name)
-                .collect();
-            if !near.is_empty() {
-                failure = failure.hint(format!("close titles: {}", near.join(", ")));
-            }
-            Err(failure)
-        }
+        WikiTarget::Missing(path) if vault::period_stem(arg).is_some() => Ok(Target::Period(path)),
+        WikiTarget::Missing(_) => Err(missing_note(root, arg)),
         WikiTarget::Invalid => Err(Failure::new(2, format!("{arg:?} cannot name a note"))
             .hint("titles cannot contain empty, dot-leading, or backslash parts")),
+    }
+}
+
+/// Exit 3 for a NOTE argument that names no note, with close titles.
+fn missing_note(root: &Path, arg: &str) -> Failure {
+    let failure = Failure::new(EXIT_NOT_FOUND, format!("no note called {arg:?}"));
+    let near: Vec<String> = search_notes(root, arg, 4)
+        .into_iter()
+        .filter(|hit| hit.snippet.is_none())
+        .map(|hit| hit.name)
+        .collect();
+    if near.is_empty() {
+        failure
+    } else {
+        failure.hint(format!("close titles: {}", near.join(", ")))
     }
 }
 
@@ -595,6 +606,7 @@ fn cmd_note(root: &Path, title: &str, path_only: bool, json: bool) -> Result<(),
     let path = match resolve_target(root, title)? {
         Target::Day(date) => existing_daily(root, date)?,
         Target::Note(path) => path,
+        Target::Period(_) => return Err(missing_note(root, title)),
     };
     if path_only && !json {
         println!("{}", path.display());
@@ -717,7 +729,7 @@ fn cmd_append(
                 Failure::new(EXIT_FAILED, format!("could not write the daily note: {e}"))
             })?
         }
-        Target::Note(path) => path,
+        Target::Note(path) | Target::Period(path) => path,
     };
     let idx = match section {
         Some(heading) => write::append_to_section(&path, heading, text),
@@ -775,6 +787,7 @@ fn cmd_edit(
     let path = match resolve_target(root, note)? {
         Target::Day(date) => existing_daily(root, date)?,
         Target::Note(path) => path,
+        Target::Period(_) => return Err(missing_note(root, note)),
     };
     let text = read_note(&path)?;
     let lower = needle.to_lowercase();
@@ -875,6 +888,8 @@ fn cmd_section(
             })?
         }
         Target::Day(date) => existing_daily(root, date)?,
+        Target::Period(path) if creating => path,
+        Target::Period(_) => return Err(missing_note(root, note)),
         Target::Note(path) => path,
     };
     let outcome = write::edit_section_on_disk(&path, heading, edit).map_err(|e| {
@@ -1416,6 +1431,59 @@ mod tests {
         cmd_section(&root.0, "2026-09-21", "### Seat", &replace("- a", Some(write::SectionPlace::End)), "seat", false)
             .expect("created");
         assert_eq!(root.read("Calendar/20260921.md"), "### Seat\n- a\n");
+    }
+
+    #[test]
+    fn append_starts_a_missing_period_note() {
+        let root = Scratch::new("append-period");
+        // A week, lower-case `w` accepted, lands on the canonical file name.
+        cmd_append(&root.0, "2026-w51", "- a line", Some("### Thoughts"), "seat", true).expect("week");
+        assert_eq!(root.read("Calendar/2026-W51.md"), "### Thoughts\n- a line\n");
+        // A month, with no section: the text is the whole note.
+        cmd_append(&root.0, "2027-01", "- first", None, "seat", false).expect("month");
+        assert_eq!(root.read("Calendar/2027-01.md"), "- first\n");
+        // A second append joins the note the first one started.
+        cmd_append(&root.0, "2026-W51", "- another", Some("thoughts"), "seat", false).expect("again");
+        assert_eq!(root.read("Calendar/2026-W51.md"), "### Thoughts\n- a line\n- another\n");
+        let log = root.activity();
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().all(|entry| entry.actor == "seat" && entry.action == "append"));
+        // A regular note must still exist first.
+        let err = cmd_append(&root.0, "Nope", "x", None, "seat", false).expect_err("no note");
+        assert_eq!(err.code, EXIT_NOT_FOUND);
+        assert!(!root.0.join("Notes/Nope.md").exists());
+    }
+
+    #[test]
+    fn section_starts_a_missing_period_note_only_with_create() {
+        let root = Scratch::new("section-period");
+        for (note, file) in [("2026-W51", "Calendar/2026-W51.md"), ("2027-01", "Calendar/2027-01.md")] {
+            let err = cmd_section(&root.0, note, "### Plan", &replace("- a", None), "seat", false)
+                .expect_err("no note yet");
+            assert_eq!(err.code, EXIT_NOT_FOUND);
+            assert!(!root.0.join(file).exists());
+            cmd_section(&root.0, note, "### Plan", &replace("- a\n- b", Some(write::SectionPlace::End)), "seat", true)
+                .expect("created");
+            assert_eq!(root.read(file), "### Plan\n- a\n- b\n");
+            // The note now exists, so the block is replaced like any other.
+            cmd_section(&root.0, note, "plan", &replace("- c", None), "seat", false).expect("replaced");
+            assert_eq!(root.read(file), "### Plan\n- c\n");
+        }
+        assert_eq!(root.activity().len(), 4);
+    }
+
+    #[test]
+    fn reads_and_line_edits_never_start_a_period_note() {
+        let root = Scratch::new("period-read");
+        let err = cmd_note(&root.0, "2026-W51", false, true).expect_err("no note yet");
+        assert_eq!(err.code, EXIT_NOT_FOUND);
+        let err = cmd_edit(&root.0, "2026-W51", "a line", EditOp::Delete, "seat", false).expect_err("no note yet");
+        assert_eq!(err.code, EXIT_NOT_FOUND);
+        let err = cmd_section(&root.0, "2026-W51", "plan", &write::SectionEdit::Delete, "seat", false)
+            .expect_err("no note yet");
+        assert_eq!(err.code, EXIT_NOT_FOUND);
+        assert!(!root.0.join("Calendar/2026-W51.md").exists());
+        assert!(root.activity().is_empty());
     }
 
     #[test]
