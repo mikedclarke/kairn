@@ -5,6 +5,24 @@ in [release-notes/UNRELEASED.md](release-notes/UNRELEASED.md) as they are built 
 here when a version ships. The release process is described in
 [docs/RELEASING.md](docs/RELEASING.md).
 
+## 0.3.9 (2026-12-14)
+
+### Added
+
+- On the Mac, the day's Apple Calendar events show above the daily note and in the sidebar timeline.
+- On the Mac, Apple Reminders due on a day show on that day and can be ticked off from Kairn.
+- On the Mac, Send to Reminders turns a task in a note into an Apple reminder with its date and time.
+- On the Mac, Send to Calendar turns a timed line in a note into an Apple Calendar event.
+- On the Mac, a Calendar & Reminders settings tab chooses which calendars and lists show and where new events and reminders go.
+
+### Improved
+
+- `kairn append` and `kairn section --create` start a week, month, quarter or year note that does not exist yet.
+
+### Fixed
+
+- The jump switcher understands today, tomorrow and yesterday.
+
 ## 0.3.8 (2026-11-15)
 
 ### Added
