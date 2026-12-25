@@ -53,3 +53,6 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 - A date typed without a year means the nearest one, so "jan 5" in December is next month.
 - A month and a year, such as "jan 2027", is no longer taken for a day in the year 27.
 - Pressing Enter quickly in the switcher opens what you typed, not an earlier result.
+- Up and Down move one row on screen inside a wrapped paragraph and keep their column.
+- Home, End, Cmd+Left and Cmd+Right go to the edge of the row on screen, and a second press goes to the edge of the whole line.
+- A paragraph taller than the window no longer scrolls the cursor out of view.

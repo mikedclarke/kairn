@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Corners, DispatchPhase, Edges, Element, ElementId,
-    ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
+    ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
     GlobalElementId, Hsla, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
     ScrollHandle, SharedString, Size, StrikethroughStyle, Style, Styled as _, Task, TextRun,
@@ -105,6 +105,14 @@ pub struct NoteEditor {
     /// The selection a triple-click made, line break included, until the
     /// caret or the selection changes: typing over it keeps the break.
     whole_line: Option<Range<usize>>,
+    /// Where on screen Up and Down aim, from the edge of the text area: held
+    /// through a run of them, so a short row on the way loses nothing, until
+    /// the caret goes anywhere else.
+    wanted_x: Option<Pixels>,
+    /// Where a line wraps, one offset is both the end of a row and the start
+    /// of the next. Whether the caret is on the lower of the two; elsewhere
+    /// this means nothing.
+    on_lower_row: bool,
     /// A mouse drag-select is in progress (mouse down through mouse up).
     selecting: bool,
     /// An in-flight drag that started on a line's handle or glyph: released
@@ -160,6 +168,9 @@ pub(crate) struct EditorLayout {
     /// `indent` already includes it.
     pub gutter: Pixels,
     pub slots: Vec<LineSlot>,
+    /// The font the slots were shaped in, for shaping a line outside a
+    /// layout pass, where the window no longer knows it.
+    pub font: Font,
     /// Total height of the slots, the measured layout's answer.
     pub content_height: Pixels,
 }
@@ -287,6 +298,69 @@ pub(crate) struct ShapedEntry {
     pub prefix_len: usize,
 }
 
+impl ShapedEntry {
+    fn rows(&self) -> usize {
+        self.wrapped
+            .as_ref()
+            .map_or(1, |w| w.wrap_boundaries().len() + 1)
+    }
+
+    /// The display index at which `row` starts.
+    fn row_start(&self, row: usize) -> usize {
+        match &self.wrapped {
+            Some(wrapped) if row > 0 => {
+                let wrap = wrapped.wrap_boundaries()[row - 1];
+                wrapped.runs()[wrap.run_ix].glyphs[wrap.glyph_ix].index
+            }
+            _ => 0,
+        }
+    }
+
+    /// The display index at which `row` ends: the next one's start.
+    fn row_end(&self, row: usize) -> usize {
+        if row + 1 < self.rows() {
+            self.row_start(row + 1)
+        } else {
+            self.display.len()
+        }
+    }
+
+    /// Where a caret at display index `ix` stands, from the text's origin.
+    fn caret_point(&self, ix: usize, on_lower_row: bool) -> Point<Pixels> {
+        if on_lower_row && let Some(row) = (1..self.rows()).find(|row| self.row_start(*row) == ix) {
+            return point(px(0.), self.line_height * row as f32);
+        }
+        self.wrapped
+            .as_ref()
+            .and_then(|w| w.position_for_index(ix, self.line_height))
+            .unwrap_or_default()
+    }
+
+    /// The display index on `row` nearest to `x`, measured from the text's
+    /// origin.
+    fn index_near(&self, row: usize, x: Pixels) -> usize {
+        let Some(wrapped) = &self.wrapped else {
+            return 0;
+        };
+        let at = point(x.max(px(0.)), self.line_height * (row as f32 + 0.5));
+        let (Ok(under), Ok(closest)) = (
+            wrapped.index_for_position(at, self.line_height),
+            wrapped.closest_index_for_position(at, self.line_height),
+        ) else {
+            return self.row_end(row);
+        };
+        // Anywhere on a line's last character, gpui's closest is its end.
+        let text = &wrapped.unwrapped_layout;
+        let x = text.x_for_index(self.row_start(row)) + at.x;
+        let distance = |ix| (text.x_for_index(ix) - x).abs();
+        if distance(closest) < distance(under) {
+            closest
+        } else {
+            under
+        }
+    }
+}
+
 #[derive(Default)]
 struct ShapeCache {
     width: Pixels,
@@ -403,6 +477,8 @@ impl NoteEditor {
             cursor: 0,
             selection_anchor: None,
             whole_line: None,
+            wanted_x: None,
+            on_lower_row: false,
             selecting: false,
             line_drag: None,
             hovered_line: None,
@@ -442,11 +518,15 @@ impl NoteEditor {
     }
 
     fn apply_document_change(&mut self, change: notes::DocumentChange, cx: &mut Context<Self>) {
+        let cursor = self.cursor;
         if change.text_changed {
             self.carry_offsets(&change.positions);
             self.drop_stale_offsets();
         } else {
             self.cursor = change.cursor;
+        }
+        if self.cursor != cursor {
+            self.wanted_x = None;
         }
         if let Some(copy) = change.conflict_copy {
             cx.emit(NoteEditorEvent::ConflictSaved(copy));
@@ -493,6 +573,7 @@ impl NoteEditor {
     pub fn focus_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cursor = self.text().find('\n').unwrap_or(self.text().len());
         self.selection_anchor = None;
+        self.wanted_x = None;
         self.follow_cursor.set(true);
         window.focus(&self.focus_handle);
         cx.notify();
@@ -579,6 +660,8 @@ impl NoteEditor {
     fn after_edit_inner(&mut self, follow: bool, cx: &mut Context<Self>) {
         self.selection_anchor = None;
         self.whole_line = None;
+        self.wanted_x = None;
+        self.on_lower_row = false;
         self.hovered_link = None;
         self.reset_blink(cx);
         if follow {
@@ -590,6 +673,8 @@ impl NoteEditor {
 
     fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
         self.whole_line = None;
+        self.wanted_x = None;
+        self.on_lower_row = false;
         self.buffer.break_undo_group();
         self.reset_blink(cx);
         self.follow_cursor.set(true);
@@ -856,12 +941,12 @@ impl NoteEditor {
         self.move_cursor_to(target, false, cx);
     }
 
-    fn on_up(&mut self, _: &EditorUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_vertical(-1, false, cx);
+    fn on_up(&mut self, _: &EditorUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(-1, false, window, cx);
     }
 
-    fn on_down(&mut self, _: &EditorDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_vertical(1, false, cx);
+    fn on_down(&mut self, _: &EditorDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(1, false, window, cx);
     }
 
     fn on_select_left(&mut self, _: &EditorSelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -874,12 +959,17 @@ impl NoteEditor {
         self.move_cursor_to(target, true, cx);
     }
 
-    fn on_select_up(&mut self, _: &EditorSelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_vertical(-1, true, cx);
+    fn on_select_up(&mut self, _: &EditorSelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(-1, true, window, cx);
     }
 
-    fn on_select_down(&mut self, _: &EditorSelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_vertical(1, true, cx);
+    fn on_select_down(
+        &mut self,
+        _: &EditorSelectDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_vertical(1, true, window, cx);
     }
 
     /// Word-left, with a hidden marker treated as part of the gap between
@@ -926,41 +1016,106 @@ impl NoteEditor {
         self.move_cursor_to(target, true, cx);
     }
 
-    /// Line-start for the home motion: the visible start of the line, which
-    /// on a glyph line is its content start.
-    fn line_home_target(&self) -> usize {
+    /// The line `line` as it is drawn with the caret on it: the stored one
+    /// when it has the caret, else shaped now, since a line that shows its
+    /// markdown can wrap elsewhere than one that hides it.
+    fn caret_line(
+        &self,
+        line: &Range<usize>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<Rc<ShapedEntry>> {
+        let key = self.layout_key.as_ref()?;
+        let layout = self.layout.borrow();
+        let layout = layout.as_ref()?;
+        let stored = layout
+            .slots
+            .iter()
+            .find(|s| s.raw_start == line.start && s.entry.active);
+        if key.revision == self.buffer.revision()
+            && let Some(slot) = stored
+        {
+            return Some(slot.entry.clone());
+        }
+        let raw = &self.text()[line.clone()];
+        Some(Rc::new(shape_entry(
+            raw,
+            true,
+            key.width,
+            None,
+            None,
+            cx.kairn(),
+            &layout.font,
+            window,
+        )))
+    }
+
+    /// Where the caret stands in its own line, from the text's origin.
+    fn caret_point_in(&self, line_start: usize, entry: &ShapedEntry) -> Point<Pixels> {
+        let ix = (self.cursor - line_start).saturating_sub(entry.prefix_len);
+        entry.caret_point(ix, self.on_lower_row)
+    }
+
+    /// The caret's row in its own line, counted from the line's first.
+    fn caret_row_in(&self, line_start: usize, entry: &ShapedEntry) -> usize {
+        (self.caret_point_in(line_start, entry).y / entry.line_height).round() as usize
+    }
+
+    /// To the start of the caret's row, or from there to the visible start of
+    /// the whole line, which on a glyph line is its content start.
+    fn move_to_row_start(&mut self, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         let line = self.line_range_at(self.cursor);
-        self.hidden_marker_end(&line).unwrap_or(line.start)
+        let Some(entry) = self.caret_line(&line, window, cx) else {
+            return;
+        };
+        let row = self.caret_row_in(line.start, &entry);
+        let mut target = line.start + entry.prefix_len + entry.row_start(row);
+        if target == self.cursor {
+            target = self.hidden_marker_end(&line).unwrap_or(line.start);
+        }
+        self.move_cursor_to(target, extend, cx);
+        self.on_lower_row = true;
     }
 
-    fn on_line_start(&mut self, _: &EditorLineStart, _: &mut Window, cx: &mut Context<Self>) {
-        let target = self.line_home_target();
-        self.move_cursor_to(target, false, cx);
+    /// To the end of the caret's row, or from there to the end of the whole
+    /// line.
+    fn move_to_row_end(&mut self, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.line_range_at(self.cursor);
+        let Some(entry) = self.caret_line(&line, window, cx) else {
+            return;
+        };
+        let row = self.caret_row_in(line.start, &entry);
+        let mut target = line.start + entry.prefix_len + entry.row_end(row);
+        if target == self.cursor {
+            target = line.end;
+        }
+        self.move_cursor_to(target, extend, cx);
     }
 
-    fn on_line_end(&mut self, _: &EditorLineEnd, _: &mut Window, cx: &mut Context<Self>) {
-        let target = self.line_range_at(self.cursor).end;
-        self.move_cursor_to(target, false, cx);
+    fn on_line_start(&mut self, _: &EditorLineStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to_row_start(false, window, cx);
+    }
+
+    fn on_line_end(&mut self, _: &EditorLineEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to_row_end(false, window, cx);
     }
 
     fn on_select_line_start(
         &mut self,
         _: &EditorSelectLineStart,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.line_home_target();
-        self.move_cursor_to(target, true, cx);
+        self.move_to_row_start(true, window, cx);
     }
 
     fn on_select_line_end(
         &mut self,
         _: &EditorSelectLineEnd,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.line_range_at(self.cursor).end;
-        self.move_cursor_to(target, true, cx);
+        self.move_to_row_end(true, window, cx);
     }
 
     fn on_doc_start(&mut self, _: &EditorDocStart, _: &mut Window, cx: &mut Context<Self>) {
@@ -1041,6 +1196,7 @@ impl NoteEditor {
     fn on_select_all(&mut self, _: &EditorSelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.selection_anchor = Some(0);
         self.cursor = self.text().len();
+        self.wanted_x = None;
         self.buffer.break_undo_group();
         self.reset_blink(cx);
         cx.notify();
@@ -1073,39 +1229,66 @@ impl NoteEditor {
         self.after_edit(cx);
     }
 
-    fn move_vertical(&mut self, delta: i64, extend: bool, cx: &mut Context<Self>) {
+    /// Up (`delta` below zero) or Down by one row on screen, keeping the
+    /// caret's place across it.
+    fn move_vertical(
+        &mut self,
+        delta: i64,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let up = delta < 0;
         if extend {
             self.selection_anchor.get_or_insert(self.cursor);
         } else {
             if let Some(sel) = self.selection() {
-                self.cursor = if delta < 0 { sel.start } else { sel.end };
+                let from = if up { sel.start } else { sel.end };
+                if from != self.cursor {
+                    self.cursor = from;
+                    self.wanted_x = None;
+                    // At a wrap point, the row the selected text is on.
+                    self.on_lower_row = up;
+                }
             }
             self.selection_anchor = None;
         }
         let line = self.line_range_at(self.cursor);
-        let col = self.text()[line.start..self.cursor].chars().count();
-        let target_start = if delta < 0 {
-            if line.start == 0 {
-                self.cursor = self.snap_to_content(0);
-                self.after_cursor_move(cx);
-                return;
-            }
-            self.line_range_at(line.start - 1).start
-        } else {
-            if line.end >= self.text().len() {
-                self.cursor = self.text().len();
-                self.after_cursor_move(cx);
-                return;
-            }
-            line.end + 1
+        let Some(entry) = self.caret_line(&line, window, cx) else {
+            return;
         };
-        let target = self.line_range_at(target_start);
-        let byte = self.text()[target.clone()]
-            .char_indices()
-            .nth(col)
-            .map_or(target.end, |(i, _)| target.start + i);
-        self.cursor = self.snap_to_content(byte);
+        let caret = self.caret_point_in(line.start, &entry);
+        let row = self.caret_row_in(line.start, &entry);
+        let wanted = self.wanted_x.unwrap_or(entry.indent + caret.x);
+        let next_line = if up {
+            (line.start > 0).then(|| self.line_range_at(line.start - 1))
+        } else {
+            (line.end < self.text().len()).then(|| self.line_range_at(line.end + 1))
+        };
+        let arrival = if up && row > 0 {
+            Some((line, entry, row - 1))
+        } else if !up && row + 1 < entry.rows() {
+            Some((line, entry, row + 1))
+        } else {
+            next_line.and_then(|line| {
+                let entry = self.caret_line(&line, window, cx)?;
+                let row = if up { entry.rows() - 1 } else { 0 };
+                Some((line, entry, row))
+            })
+        };
+        let mut on_lower_row = false;
+        self.cursor = match arrival {
+            Some((line, entry, row)) => {
+                let ix = entry.index_near(row, wanted - entry.indent);
+                on_lower_row = ix == entry.row_start(row);
+                line.start + entry.prefix_len + ix
+            }
+            None if up => self.snap_to_content(0),
+            None => self.text().len(),
+        };
         self.after_cursor_move(cx);
+        self.wanted_x = Some(wanted);
+        self.on_lower_row = on_lower_row;
     }
 
     /// Undo the buffer's most recent step. Called by the workspace, which
@@ -1415,12 +1598,16 @@ impl NoteEditor {
                     _ if event.modifiers.shift => {
                         self.selecting = true;
                         self.move_cursor_to(target, true, cx);
+                        self.on_lower_row = true;
                     }
                     _ => {
                         self.selecting = true;
                         self.selection_anchor = Some(target);
                         self.cursor = target;
                         self.after_cursor_move(cx);
+                        // A click past a row's text goes to the line's end,
+                        // so one that finds a wrap point was on the row below.
+                        self.on_lower_row = true;
                     }
                 }
             }
@@ -1482,8 +1669,10 @@ impl NoteEditor {
             && let Some(offset) = self.offset_for_point(event.position)
             && offset != self.cursor
         {
-            self.selection_anchor.get_or_insert(self.cursor);
+            let anchor = *self.selection_anchor.get_or_insert(self.cursor);
             self.whole_line = None;
+            self.wanted_x = None;
+            self.on_lower_row = offset < anchor;
             self.cursor = offset;
             self.follow_cursor.set(true);
             cx.notify();
@@ -1656,9 +1845,13 @@ impl NoteEditor {
         let Some(toggled) = notes::toggle_task_line(&line) else { return };
         let before = self.text().to_string();
         self.buffer.edit(raw_range, &toggled, self.cursor, now_ms());
-        let selection = (self.selection_anchor, self.whole_line.take());
+        let caret = (
+            self.selection_anchor,
+            self.whole_line.take(),
+            self.on_lower_row,
+        );
         self.after_edit_inner(false, cx);
-        (self.selection_anchor, self.whole_line) = selection;
+        (self.selection_anchor, self.whole_line, self.on_lower_row) = caret;
         self.carry_offsets(&notes::PositionMap::between(&before, self.text()));
     }
 
@@ -1855,6 +2048,7 @@ impl NoteEditor {
             }
         }
         let cursor_line = self.line_range_at(self.cursor);
+        let font = window.text_style().font();
         let mut slots = Vec::new();
         let mut y = px(0.);
         let mut start = 0usize;
@@ -1864,7 +2058,7 @@ impl NoteEditor {
                 .hovered_link
                 .as_ref()
                 .and_then(|(ls, range)| (*ls == start).then(|| range.clone()));
-            let entry = self.entry_for(raw, active, hover, width, &t, window);
+            let entry = self.entry_for(raw, active, hover, width, &t, &font, window);
             let height = entry.pad_top + entry.text_height + entry.pad_bottom;
             slots.push(LineSlot { raw_start: start, raw_len: raw.len(), y, height, entry });
             y += height;
@@ -1875,10 +2069,17 @@ impl NoteEditor {
         let mut layout = self.layout.borrow_mut();
         let bounds = layout.as_ref().map(|l| l.bounds).unwrap_or_default();
         let gutter = px(HANDLE_GUTTER * (t.editor_size / theme::EDITOR_BASE_SIZE));
-        *layout = Some(EditorLayout { bounds, gutter, slots, content_height: y });
+        *layout = Some(EditorLayout {
+            bounds,
+            gutter,
+            slots,
+            font,
+            content_height: y,
+        });
         y
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn entry_for(
         &self,
         raw: &str,
@@ -1886,6 +2087,7 @@ impl NoteEditor {
         hover: Option<Range<usize>>,
         width: Pixels,
         t: &KairnTheme,
+        font: &Font,
         window: &mut Window,
     ) -> Rc<ShapedEntry> {
         // The active line is never cached: its shaping also depends on the
@@ -1913,6 +2115,7 @@ impl NoteEditor {
             }),
             hover,
             t,
+            font,
             window,
         ));
         if cacheable {
@@ -1927,7 +2130,7 @@ impl NoteEditor {
         entry
     }
 
-    /// Keep the cursor visible inside the note's scroll viewport.
+    /// Keep the caret's row visible inside the note's scroll viewport.
     fn follow_cursor_now(&self) {
         let Some(layout) = &*self.layout.borrow() else { return };
         let Some(slot) = layout
@@ -1943,8 +2146,17 @@ impl NoteEditor {
         if viewport.size.height <= px(0.) {
             return;
         }
-        let top = layout.bounds.origin.y + slot.y;
-        let bottom = top + slot.height;
+        // A line's first and last rows bring its padding with them.
+        let row = self.caret_row_in(slot.raw_start, &slot.entry);
+        let row_top = slot.text_origin_in(&layout.bounds).y + slot.entry.line_height * row as f32;
+        let mut top = layout.bounds.origin.y + slot.y;
+        let mut bottom = top + slot.height;
+        if row > 0 {
+            top = row_top;
+        }
+        if row + 1 < slot.entry.rows() {
+            bottom = row_top + slot.entry.line_height;
+        }
         let margin = px(8.);
         let mut offset = self.scroll_handle.offset();
         if bottom + margin > viewport.origin.y + viewport.size.height {
@@ -2224,8 +2436,12 @@ impl gpui::EntityInputHandler for NoteEditor {
             .iter()
             .find(|s| (s.raw_start..=s.raw_start + s.raw_len).contains(&range.start))?;
         let wrapped = slot.entry.wrapped.as_ref()?;
-        let ix = (range.start - slot.raw_start).saturating_sub(slot.entry.prefix_len);
-        let local = wrapped.position_for_index(ix, slot.entry.line_height)?;
+        let local = if range.start == self.cursor {
+            self.caret_point_in(slot.raw_start, &slot.entry)
+        } else {
+            let ix = (range.start - slot.raw_start).saturating_sub(slot.entry.prefix_len);
+            wrapped.position_for_index(ix, slot.entry.line_height)?
+        };
         let origin = slot.text_origin_in(&element_bounds) + local;
         Some(Bounds::new(origin, size(px(2.), slot.entry.line_height)))
     }
@@ -2380,6 +2596,7 @@ fn span_style(kind: SpanKind, base: Hsla, t: &KairnTheme) -> (Hsla, Option<Hsla>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shape_entry(
     raw: &str,
     active: bool,
@@ -2387,6 +2604,7 @@ fn shape_entry(
     marked_local: Option<Range<usize>>,
     hover_local: Option<Range<usize>>,
     t: &KairnTheme,
+    font: &Font,
     window: &mut Window,
 ) -> ShapedEntry {
     let parsed = notes::parse_line(raw);
@@ -2433,7 +2651,7 @@ fn shape_entry(
     }
 
     let base_font = {
-        let mut f = window.text_style().font();
+        let mut f = font.clone();
         f.weight = style.weight;
         f
     };
@@ -2849,6 +3067,400 @@ mod tests {
         }
     }
 
+    /// The width of one character at the default editor size, 14px, in the test
+    /// text system, which gives every character 0.6 of the font size.
+    const CHAR: f32 = 14. * 0.6;
+
+    /// Put the caret at `at` with the keyboard in the editor.
+    fn place(
+        editor: &gpui::Entity<super::NoteEditor>,
+        at: usize,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        editor.update_in(cx, |ed, window, cx| {
+            window.focus(&ed.focus_handle);
+            ed.move_cursor_to(at, false, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// The caret's offset after `keys`.
+    fn press(
+        editor: &gpui::Entity<super::NoteEditor>,
+        keys: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) -> usize {
+        cx.simulate_keystrokes(keys);
+        editor.read_with(cx, |ed, _| ed.cursor)
+    }
+
+    /// Where each row of the line at `start` begins, as last drawn.
+    fn row_starts(ed: &super::NoteEditor, start: usize) -> Vec<usize> {
+        let layout = ed.layout.borrow();
+        let slot = layout
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .find(|s| s.raw_start == start)
+            .unwrap();
+        let wrapped = slot.entry.wrapped.as_ref().unwrap();
+        std::iter::once(0)
+            .chain(
+                wrapped
+                    .wrap_boundaries()
+                    .iter()
+                    .map(|b| wrapped.runs()[b.run_ix].glyphs[b.glyph_ix].index),
+            )
+            .map(|ix| start + slot.entry.prefix_len + ix)
+            .collect()
+    }
+
+    /// Click `chars` characters into row `row` of the line at `start`.
+    fn click(
+        editor: &gpui::Entity<super::NoteEditor>,
+        start: usize,
+        row: usize,
+        chars: f32,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let at = editor.read_with(cx, |ed, _| {
+            let layout = ed.layout.borrow();
+            let layout = layout.as_ref().unwrap();
+            let slot = layout.slots.iter().find(|s| s.raw_start == start).unwrap();
+            slot.text_origin_in(&layout.bounds)
+                + super::point(
+                    super::px(CHAR * chars + 1.),
+                    slot.entry.line_height * (row as f32 + 0.5),
+                )
+        });
+        cx.simulate_click(at, gpui::Modifiers::none());
+    }
+
+    /// An editor whose plain text wraps after twenty characters. The half
+    /// character over keeps rounding away from the wrap.
+    const TWENTY_CHARS: gpui::Pixels = gpui::px(CHAR * 20.5);
+
+    /// Fifteen rows at that width.
+    fn wrapped_line() -> (String, gpui::Pixels) {
+        ("abcd ".repeat(60), TWENTY_CHARS)
+    }
+
+    #[gpui::test]
+    fn down_and_up_move_one_row_inside_a_wrapped_line(cx: &mut gpui::TestAppContext) {
+        let (line, width) = wrapped_line();
+        let (_folder, editor, cx) =
+            crate::test_support::open_editor(&format!("{line}\nnext"), width, cx);
+        place(&editor, 0, cx);
+        let rows: Vec<usize> = (0..15).map(|row| row * 20).collect();
+        editor.read_with(cx, |ed, _| assert_eq!(row_starts(ed, 0), rows));
+        assert_eq!(press(&editor, "down", cx), 20);
+        place(&editor, 7, cx);
+        for row in 1..15 {
+            assert_eq!(press(&editor, "down", cx), row * 20 + 7);
+        }
+        assert_eq!(
+            press(&editor, "down", cx),
+            301 + 4,
+            "the end of the short next line"
+        );
+        for row in (0..15).rev() {
+            assert_eq!(press(&editor, "up", cx), row * 20 + 7);
+        }
+        assert_eq!(
+            press(&editor, "up", cx),
+            0,
+            "nothing above: the start of the note"
+        );
+        place(&editor, 7, cx);
+        press(&editor, "shift-down shift-down", cx);
+        editor.read_with(cx, |ed, _| assert_eq!(ed.selection(), Some(7..47)));
+        assert_eq!(press(&editor, "down", cx), 67);
+        editor.read_with(cx, |ed, _| assert_eq!(ed.selection(), None));
+    }
+
+    #[gpui::test]
+    fn the_column_on_screen_is_kept_between_a_task_and_plain_text(cx: &mut gpui::TestAppContext) {
+        let text = "* [ ] abcdefghij\nabcdefghijklmnop\n* [x] abcdefghij\n";
+        let (_folder, editor, cx) = crate::test_support::open_editor(text, gpui::px(600.), cx);
+        // Three characters after the checkbox sit nearest to six from the
+        // plain line's edge.
+        place(&editor, 9, cx);
+        assert_eq!(press(&editor, "down", cx), 17 + 6);
+        assert_eq!(press(&editor, "down", cx), 34 + 9);
+        assert_eq!(press(&editor, "up", cx), 17 + 6);
+        assert_eq!(press(&editor, "up", cx), 9);
+        // A bullet's text starts just past the plain line's second character:
+        // nearer to the start of its last one than to its end.
+        let (_folder, editor, cx) =
+            crate::test_support::open_editor("- abc\nabc", gpui::px(600.), cx);
+        place(&editor, 2, cx);
+        assert_eq!(press(&editor, "down", cx), 6 + 2);
+    }
+
+    #[gpui::test]
+    fn the_wanted_column_lasts_until_the_caret_is_put_elsewhere(cx: &mut gpui::TestAppContext) {
+        let text = "abcdefgh\nab\nabcdefgh\n";
+        let (_folder, editor, cx) = crate::test_support::open_editor(text, gpui::px(600.), cx);
+        let onto_the_short_line = |cx: &mut gpui::VisualTestContext| {
+            place(&editor, 6, cx);
+            assert_eq!(press(&editor, "down", cx), 11);
+        };
+        onto_the_short_line(cx);
+        assert_eq!(press(&editor, "down", cx), 12 + 6);
+        onto_the_short_line(cx);
+        assert_eq!(press(&editor, "left down", cx), 12 + 1, "a sideways move");
+
+        onto_the_short_line(cx);
+        click(&editor, 9, 0, 1., cx);
+        assert_eq!(press(&editor, "down", cx), 12 + 1, "a click");
+
+        // An outside line below leaves the caret alone, one above moves it.
+        onto_the_short_line(cx);
+        editor.update(cx, |ed, cx| {
+            assert!(ed.reconcile_from_disk("abcdefgh\nab\nabcdefgh\nbelow\n", cx));
+        });
+        assert_eq!(press(&editor, "down", cx), 12 + 6);
+        onto_the_short_line(cx);
+        editor.update(cx, |ed, cx| {
+            assert!(ed.reconcile_from_disk("new\nabcdefgh\nab\nabcdefgh\nbelow\n", cx));
+            assert_eq!(ed.cursor, 15);
+        });
+        assert_eq!(
+            press(&editor, "down", cx),
+            16 + 2,
+            "a merge that moves the caret"
+        );
+
+        place(&editor, 4 + 6, cx);
+        assert_eq!(press(&editor, "down", cx), 15);
+        cx.simulate_input("c");
+        assert_eq!(press(&editor, "down", cx), 17 + 3, "an edit");
+    }
+
+    #[gpui::test]
+    fn a_line_is_entered_on_the_row_it_has_once_its_markdown_shows(cx: &mut gpui::TestAppContext) {
+        // One row while its link is drawn as a name, three with the address.
+        let line = "see [name](https://example.com/one-two-three-four) end";
+        let text = format!("abcd\n{line}\nabcd");
+        let (_folder, editor, cx) = crate::test_support::open_editor(&text, TWENTY_CHARS, cx);
+        let below = 5 + line.len() + 1;
+        place(&editor, below + 2, cx);
+        editor.read_with(cx, |ed, _| assert_eq!(row_starts(ed, 5), [5]));
+        let at = press(&editor, "up", cx);
+        let rows = editor.read_with(cx, |ed, _| row_starts(ed, 5));
+        assert!(rows.len() > 2, "{rows:?}");
+        assert_eq!(at, rows.last().unwrap() + 2);
+        for start in rows.iter().rev().skip(1) {
+            assert_eq!(press(&editor, "up", cx), start + 2);
+        }
+        assert_eq!(press(&editor, "up", cx), 2);
+        assert_eq!(press(&editor, "down", cx), 5 + 2);
+    }
+
+    #[gpui::test]
+    fn a_wrap_point_keeps_the_row_the_caret_is_on(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let (line, width) = wrapped_line();
+        let (_folder, editor, cx) = crate::test_support::open_editor(&line, width, cx);
+        // Offset 40 ends the second row and starts the third. Reached along
+        // the second row's end, the next row down ends at 60.
+        place(&editor, 25, cx);
+        assert_eq!(press(&editor, "end", cx), 40);
+        assert_eq!(press(&editor, "home", cx), 20);
+        assert_eq!(press(&editor, "end down", cx), 60);
+        assert_eq!(press(&editor, "up", cx), 40);
+        assert_eq!(press(&editor, "home", cx), 20);
+        // Reached along the row starts, it is the third row's.
+        place(&editor, 0, cx);
+        assert_eq!(press(&editor, "down down", cx), 40);
+        assert_eq!(press(&editor, "end", cx), 60);
+        assert_eq!(press(&editor, "home", cx), 40);
+        assert_eq!(press(&editor, "up", cx), 20);
+        assert_eq!(press(&editor, "end", cx), 40);
+        // And so is a click there.
+        click(&editor, 0, 2, 0., cx);
+        assert_eq!(press(&editor, "end", cx), 60);
+
+        // The caret stands on the row it is on.
+        let caret = |cx: &mut gpui::VisualTestContext| {
+            editor.update_in(cx, |ed, window, cx| {
+                let (bounds, text, lh) = {
+                    let layout = ed.layout.borrow();
+                    let layout = layout.as_ref().unwrap();
+                    let slot = &layout.slots[0];
+                    (
+                        layout.bounds,
+                        slot.text_origin_in(&layout.bounds),
+                        slot.entry.line_height,
+                    )
+                };
+                let at = ed.offset_to_utf16(ed.cursor);
+                let caret = ed.bounds_for_range(at..at, bounds, window, cx).unwrap();
+                let from_text = caret.origin - text;
+                (
+                    (from_text.x / gpui::px(CHAR)).round() as usize,
+                    (from_text.y / lh).round() as usize,
+                )
+            })
+        };
+        place(&editor, 47, cx);
+        press(&editor, "home", cx);
+        assert_eq!(caret(cx), (0, 2));
+        place(&editor, 27, cx);
+        press(&editor, "end", cx);
+        assert_eq!(caret(cx), (20, 1));
+
+        // A selection's ends are on the rows its text is on.
+        place(&editor, 47, cx);
+        assert_eq!(press(&editor, "shift-home up", cx), 20);
+        place(&editor, 47, cx);
+        assert_eq!(press(&editor, "shift-home down", cx), 67);
+        place(&editor, 47, cx);
+        assert_eq!(press(&editor, "shift-end down", cx), 80);
+        click(&editor, 0, 2, 0., cx);
+        assert_eq!(press(&editor, "shift-right shift-right up", cx), 20);
+        assert_eq!(press(&editor, "end", cx), 40);
+        place(&editor, 47, cx);
+        assert_eq!(press(&editor, "shift-end down", cx), 80);
+        assert_eq!(press(&editor, "home", cx), 60);
+        let (from, to) = editor.read_with(cx, |ed, _| {
+            let layout = ed.layout.borrow();
+            let layout = layout.as_ref().unwrap();
+            let slot = &layout.slots[0];
+            let on_third_row = |chars: f32| {
+                slot.text_origin_in(&layout.bounds)
+                    + super::point(super::px(CHAR * chars + 1.), slot.entry.line_height * 2.5)
+            };
+            (on_third_row(7.), on_third_row(0.))
+        });
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+        editor.read_with(cx, |ed, _| assert_eq!(ed.selection(), Some(40..47)));
+        assert_eq!(press(&editor, "shift-end", cx), 60);
+    }
+
+    /// Each platform's keys for the same two motions.
+    fn row_keys() -> Vec<(&'static str, &'static str)> {
+        let mut keys = vec![("home", "end")];
+        if cfg!(target_os = "macos") {
+            keys.push(("cmd-left", "cmd-right"));
+        }
+        keys
+    }
+
+    #[gpui::test]
+    fn home_and_end_reach_the_row_then_the_whole_line(cx: &mut gpui::TestAppContext) {
+        let (line, width) = wrapped_line();
+        let text = format!("abcd\n{line}\nabcd");
+        let (_folder, editor, cx) = crate::test_support::open_editor(&text, width, cx);
+        for (home, end) in row_keys() {
+            place(&editor, 5 + 47, cx);
+            assert_eq!(press(&editor, home, cx), 5 + 40, "{home}");
+            assert_eq!(press(&editor, home, cx), 5, "{home} again");
+            assert_eq!(press(&editor, home, cx), 5, "{home} stays in the line");
+            place(&editor, 5 + 47, cx);
+            assert_eq!(press(&editor, end, cx), 5 + 60, "{end}");
+            assert_eq!(press(&editor, end, cx), 5 + 300, "{end} again");
+            assert_eq!(press(&editor, end, cx), 5 + 300, "{end} stays in the line");
+        }
+        // A task's first row starts after its checkbox.
+        let text = format!("* [ ] {line}");
+        let (_folder, editor, cx) = crate::test_support::open_editor(&text, width, cx);
+        for (home, _) in row_keys() {
+            place(&editor, 40, cx);
+            let row = editor.read_with(cx, |ed, _| {
+                row_starts(ed, 0)
+                    .into_iter()
+                    .rfind(|start| *start < 40)
+                    .unwrap()
+            });
+            assert!(row > 6);
+            assert_eq!(press(&editor, home, cx), row, "{home}");
+            assert_eq!(press(&editor, home, cx), 6, "{home} again");
+        }
+    }
+
+    #[gpui::test]
+    fn shift_home_and_end_select_to_the_same_places(cx: &mut gpui::TestAppContext) {
+        let (line, width) = wrapped_line();
+        let (_folder, editor, cx) = crate::test_support::open_editor(&line, width, cx);
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |ed, _| (ed.selection_anchor, ed.cursor))
+        };
+        let mut keys = vec![("shift-home", "shift-end")];
+        if cfg!(target_os = "macos") {
+            keys.push(("cmd-shift-left", "cmd-shift-right"));
+        }
+        for (home, end) in keys {
+            place(&editor, 47, cx);
+            press(&editor, home, cx);
+            assert_eq!(selected(cx), (Some(47), 40), "{home}");
+            press(&editor, home, cx);
+            assert_eq!(selected(cx), (Some(47), 0), "{home} again");
+            place(&editor, 47, cx);
+            press(&editor, end, cx);
+            assert_eq!(selected(cx), (Some(47), 60), "{end}");
+            press(&editor, end, cx);
+            assert_eq!(selected(cx), (Some(47), 300), "{end} again");
+        }
+    }
+
+    #[gpui::test]
+    fn deleting_to_the_line_start_takes_every_row_before_the_caret(cx: &mut gpui::TestAppContext) {
+        let (line, width) = wrapped_line();
+        let (_folder, editor, cx) =
+            crate::test_support::open_editor(&format!("abcd\n{line}"), width, cx);
+        place(&editor, 5 + 47, cx);
+        cx.dispatch_action(super::EditorDeleteToLineStart);
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(ed.text(), format!("abcd\n{}", &line[47..]));
+            assert_eq!(ed.cursor, 5);
+        });
+    }
+
+    #[gpui::test]
+    fn a_paragraph_taller_than_the_pane_keeps_the_caret_in_view(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let notes = tempfile::tempdir().unwrap();
+        let settings = crate::test_support::settings(&notes);
+        let (ws, cx) = crate::test_support::open_workspace(settings, cx);
+        let editor = ws.read_with(cx, |ws, _| ws.note_editor.clone().unwrap());
+        editor.update_in(cx, |ed, window, cx| {
+            let all = 0..ed.offset_to_utf16(ed.text().len());
+            ed.replace_text_in_range(Some(all), &"abcd ".repeat(6000), window, cx);
+        });
+        // A scroll set while a frame is drawn shows in the one after it.
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        for at in [0, 1, 15_000, 30_000, 14_000, 2] {
+            editor.update_in(cx, |ed, window, cx| {
+                ed.cursor = at;
+                ed.replace_text_in_range(None, "x", window, cx);
+            });
+            settle(cx);
+            editor.read_with(cx, |ed, _| {
+                let layout = ed.layout.borrow();
+                let layout = layout.as_ref().unwrap();
+                let slot = &layout.slots[0];
+                let pane = ed.scroll_handle.bounds();
+                assert!(slot.height > pane.size.height * 2., "{:?}", slot.height);
+                let lh = slot.entry.line_height;
+                let wrapped = slot.entry.wrapped.as_ref().unwrap();
+                let caret = wrapped.position_for_index(ed.cursor, lh).unwrap();
+                let top = slot.text_origin_in(&layout.bounds).y + caret.y;
+                assert!(
+                    top >= pane.top() && top + lh <= pane.bottom(),
+                    "caret at {at}: row {top:?} outside {pane:?}"
+                );
+            });
+        }
+    }
+
     #[test]
     fn typing_over_a_whole_line_keeps_its_line_break() {
         use super::typed_over;
@@ -3259,16 +3871,10 @@ impl Element for NoteEditorElement {
                 && selection.is_none()
                 && (slot.raw_start..=slot.raw_start + slot.raw_len).contains(&cursor)
             {
-                let local = slot
-                    .entry
-                    .wrapped
-                    .as_ref()
-                    .and_then(|w| {
-                        let ix =
-                            (cursor - slot.raw_start).saturating_sub(slot.entry.prefix_len);
-                        w.position_for_index(ix, slot.entry.line_height)
-                    })
-                    .unwrap_or(point(px(0.), px(0.)));
+                let local = self
+                    .editor
+                    .read(cx)
+                    .caret_point_in(slot.raw_start, &slot.entry);
                 window.paint_quad(fill(
                     Bounds::new(
                         text_origin + local - point(px(0.5), px(0.)),
