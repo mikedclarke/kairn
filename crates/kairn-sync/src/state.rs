@@ -371,6 +371,45 @@ impl StateStore {
         Ok(hash)
     }
 
+    /// Whether the server has confirmed `path`, or anything under it, as synced
+    /// by this device.
+    pub fn has_synced_under(&self, path: &VaultPath) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM state WHERE rev > 0
+                AND (path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'))",
+            [&path.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Move the rows of a path whose spelling changed from `from` to `to`, and
+    /// of everything under each folder whose spelling differs, in one
+    /// transaction. A moved row keeps its baseline, so an unsent edit still
+    /// merges, but goes back to rev 0: the server has not confirmed the new name.
+    pub fn respell(&self, from: &VaultPath, to: &VaultPath) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut parent = String::new();
+        for (old, new) in from.0.split('/').zip(to.0.split('/')) {
+            let (a, b) = (format!("{parent}{old}"), format!("{parent}{new}"));
+            if a != b {
+                tx.execute(
+                    "INSERT OR REPLACE INTO state (path, rev, baseline_hash)
+                     SELECT ?2 || substr(path, length(?1) + 1), 0, baseline_hash FROM state
+                     WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
+                    params![a, b],
+                )?;
+                tx.execute(
+                    "DELETE FROM state
+                     WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
+                    [&a],
+                )?;
+            }
+            parent = format!("{b}/");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Forget a file's state (after a tombstone is applied locally, spec §7).
     pub fn remove_file_state(&self, path: &VaultPath) -> Result<()> {
         self.conn

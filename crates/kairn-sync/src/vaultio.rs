@@ -13,8 +13,10 @@
 //! before the rename, and a scan refuses to report an empty vault when the root
 //! is simply not there.
 
+use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -99,11 +101,38 @@ impl HashCache for NoHashCache {
     fn remember(&self, _path: &VaultPath, _size: u64, _mtime_ns: i64, _hash: &ContentHash) {}
 }
 
+/// What the disk holds at a vault path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Missing,
+    File,
+    Directory,
+    /// A symlink, something behind one, or a special file: never read, written
+    /// or reported as deleted.
+    Unfollowed,
+}
+
+/// A vault path as the directory listings spell it. Components that are not on
+/// disk keep the spelling that was asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiskEntry {
+    pub spelling: VaultPath,
+    pub kind: EntryKind,
+}
+
+/// The folders under `Notes/`, and the symlinks skipped while finding them.
+pub struct NoteDirectories {
+    pub present: BTreeSet<String>,
+    pub links: BTreeSet<String>,
+}
+
 pub struct VaultIo {
     root: PathBuf,
     root_handle: Option<Dir>,
     /// The device label stamped into conflict-copy names, e.g. `IPHONE`.
     device_label: String,
+    /// Links already warned about, so a bridge that polls says it once.
+    reported_links: Mutex<HashSet<String>>,
 }
 
 impl VaultIo {
@@ -114,6 +143,7 @@ impl VaultIo {
             root,
             root_handle,
             device_label: device_label.into(),
+            reported_links: Mutex::new(HashSet::new()),
         }
     }
 
@@ -160,18 +190,92 @@ impl VaultIo {
         self.root.join(&path.0)
     }
 
-    pub fn note_directories(&self) -> io::Result<std::collections::BTreeSet<String>> {
+    /// Whether this is the first time the link at `path` is being reported.
+    pub(crate) fn first_report_of_link(&self, path: &str) -> bool {
+        self.reported_links.lock().unwrap().insert(path.to_owned())
+    }
+
+    /// What is on disk at `path`, and how the directory listings spell it.
+    pub(crate) fn on_disk(&self, path: &VaultPath) -> io::Result<DiskEntry> {
         self.validate_root()?;
-        let mut found = std::collections::BTreeSet::new();
-        fn walk(dir: &Dir, prefix: &str, found: &mut std::collections::BTreeSet<String>) -> io::Result<()> {
+        if !path.is_safe() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe vault path"));
+        }
+        let parts: Vec<&str> = path.0.split('/').collect();
+        let mut names: Vec<String> = Vec::with_capacity(parts.len());
+        let mut dir = self.root_handle.as_ref().unwrap().try_clone()?;
+        for (i, part) in parts.iter().enumerate() {
+            let entry = |mut names: Vec<String>, kind| {
+                names.extend(parts[names.len()..].iter().map(|p| (*p).to_owned()));
+                Ok(DiskEntry { spelling: VaultPath(names.join("/")), kind })
+            };
+            let Some((name, meta)) = vault_fs::listed(&dir, part)? else {
+                return entry(names, EntryKind::Missing);
+            };
+            let last = i + 1 == parts.len();
+            if meta.is_file() && !last {
+                // A file where the path needs a folder.
+                return entry(names, EntryKind::Missing);
+            }
+            names.push(name);
+            if !meta.is_file() && !meta.is_dir() {
+                return entry(names, EntryKind::Unfollowed);
+            }
+            if last {
+                let kind = if meta.is_dir() { EntryKind::Directory } else { EntryKind::File };
+                return entry(names, kind);
+            }
+            dir = dir.open_dir_nofollow(part)?;
+        }
+        unreachable!("a safe path has at least one component")
+    }
+
+    /// Rename on disk whatever differs between two spellings of one path, the
+    /// folders above it included. `before` runs first, with the file locked.
+    pub(crate) fn respell(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+        before: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _lock = if self.on_disk(from)?.kind == EntryKind::File {
+            let (dir, name) = self.parent(from, false)?;
+            Some(vault_fs::lock(&dir, &name)?)
+        } else {
+            None
+        };
+        before()?;
+        let pairs: Vec<(&str, &str)> = from.0.split('/').zip(to.0.split('/')).collect();
+        let last = pairs.iter().rposition(|(a, b)| a != b);
+        let mut dir = self.root_handle.as_ref().unwrap().try_clone()?;
+        for (i, (a, b)) in pairs.iter().enumerate().take(last.map_or(0, |last| last + 1)) {
+            if a != b {
+                dir.rename(a, &dir, b)?;
+                vault_fs::sync_directory(&dir)?;
+            }
+            if Some(i) != last {
+                dir = dir.open_dir_nofollow(b)?;
+            }
+        }
+        let now = self.on_disk(to)?.spelling;
+        if now != *to {
+            return Err(io::Error::other(format!("could not rename {now} to {to} on disk")).into());
+        }
+        Ok(())
+    }
+
+    pub fn note_directories(&self) -> io::Result<NoteDirectories> {
+        self.validate_root()?;
+        let mut found = NoteDirectories { present: BTreeSet::new(), links: BTreeSet::new() };
+        fn walk(dir: &Dir, prefix: &str, found: &mut NoteDirectories) -> io::Result<()> {
             for entry in dir.entries()? {
                 let entry = entry?;
                 let name = entry.file_name().into_string().map_err(|_| io::Error::other("non-UTF8 directory"))?;
                 let path = format!("{prefix}/{name}");
                 if name.starts_with('.') || name.starts_with('@') { continue; }
-                if entry.file_type()?.is_symlink() { return Err(io::Error::other("directory catalog refuses symlinks")); }
+                if entry.file_type()?.is_symlink() { found.links.insert(path); continue; }
                 if entry.file_type()?.is_dir() {
-                    found.insert(path.clone());
+                    found.present.insert(path.clone());
                     walk(&dir.open_dir_nofollow(&name)?, &path, found)?;
                 }
             }
@@ -185,6 +289,10 @@ impl VaultIo {
     }
 
     pub fn remove_empty_directory(&self, path: &VaultPath) -> io::Result<()> {
+        // Another spelling of the name is a folder that is still wanted.
+        if self.on_disk(path)? != (DiskEntry { spelling: path.clone(), kind: EntryKind::Directory }) {
+            return Ok(());
+        }
         let (parent, name) = match self.parent(path, false) {
             Ok(p) => p,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

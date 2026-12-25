@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::{Dir, Metadata, OpenOptions};
 
 use crate::types::VaultPath;
 
@@ -50,6 +50,43 @@ pub(super) fn same_directory(left: &Dir, right: &Dir) -> io::Result<bool> {
     let left = left.dir_metadata()?;
     let right = right.dir_metadata()?;
     Ok(left.dev() == right.dev() && left.ino() == right.ino())
+}
+
+/// What `name` opens in `dir`, under the name the directory listing gives it;
+/// `None` when it opens nothing. A disk that ignores capitals opens a file by
+/// any spelling, and only the listing says which one it has: the spelling an
+/// open handle reports can change on an ordinary save while the listing keeps
+/// the old one.
+pub(super) fn listed(dir: &Dir, name: &str) -> io::Result<Option<(String, Metadata)>> {
+    let meta = match dir.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut others = Vec::new();
+    for entry in dir.entries()? {
+        let Ok(other) = entry?.file_name().into_string() else { continue };
+        if other == name {
+            return Ok(Some((other, meta)));
+        }
+        others.push(other);
+    }
+    // Two hard links are one file under unrelated names, so a match that
+    // differs only by capitals is preferred over any other.
+    let folded = name.to_lowercase();
+    others.sort_by_key(|other| other.to_lowercase() != folded);
+    for other in others {
+        match dir.symlink_metadata(&other) {
+            Ok(m) if m.ino() == meta.ino() && m.dev() == meta.dev() => return Ok(Some((other, meta))),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "a name changed while its folder was being read; retry",
+    ))
 }
 
 fn options() -> OpenOptions {

@@ -1,8 +1,8 @@
 //! Retirement catalog for directories that file-only sync used to leave behind.
 use crate::{
     cycle::SyncContext,
-    types::VaultPath,
-    vaultio::{Precondition, VaultIo},
+    types::{SyncEvent, VaultPath},
+    vaultio::{NoteDirectories, Precondition, VaultIo},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -47,10 +47,12 @@ pub fn publish(ctx: &SyncContext<'_>) -> Result<()> {
     let path = VaultPath::new(CATALOG);
     let before = ctx.vault.read_opt(&path)?;
     let mut known = BTreeSet::new();
+    let mut already_retired = BTreeSet::new();
     if let Some(bytes) = &before {
         let old = decode(bytes)?;
         known.extend(old.present);
-        known.extend(old.retired);
+        known.extend(old.retired.iter().cloned());
+        already_retired = old.retired;
     } else {
         // One migration read of retained history recovers ancestors of notes
         // deleted before catalogs existed. It reads metadata, never note bodies.
@@ -72,8 +74,32 @@ pub fn publish(ctx: &SyncContext<'_>) -> Result<()> {
             }
         }
     }
-    let present = ctx.vault.note_directories()?;
-    let retired = known.difference(&present).cloned().collect();
+    let NoteDirectories { mut present, links } = ctx.vault.note_directories()?;
+    for link in &links {
+        if ctx.vault.first_report_of_link(link) {
+            (ctx.emit)(SyncEvent::Error(format!(
+                "{link} is a link, which sync does not follow; it was skipped"
+            )));
+        }
+    }
+    // A folder that a link has replaced is not gone, so it is not newly retired.
+    let behind_link = |path: &str| {
+        links.iter().any(|link| {
+            path.strip_prefix(link.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let mut retired = BTreeSet::new();
+    for path in known {
+        if present.contains(&path) {
+            continue;
+        }
+        if behind_link(&path) && !already_retired.contains(&path) {
+            present.insert(path);
+        } else {
+            retired.insert(path);
+        }
+    }
     let bytes = serde_json::to_vec(&Catalog {
         version: 1,
         present,

@@ -25,7 +25,7 @@ use crate::transport::{Transport, TransportError};
 use crate::types::{
     ContentHash, CycleReport, JournalEntry, PutOutcome, Rev, SyncConfig, SyncEvent, VaultPath,
 };
-use crate::vaultio::{Precondition, VaultIo};
+use crate::vaultio::{DiskEntry, EntryKind, Precondition, VaultIo};
 
 /// A page of journal entries per `changes` request. Files are tiny; a large page
 /// keeps a normal day's sync to one round trip.
@@ -161,14 +161,27 @@ fn pull(ctx: &SyncContext, report: &mut CycleReport) -> Result<()> {
     // whole backlog while the applied cursor stays below the oldest head not
     // yet applied, so a crash anywhere below leaves the rest to the next cycle.
     ctx.state.record_pending_pulls(&heads)?;
-    heads.sort_by(apply_order);
+    // A rename of capitals alone is an upload of the new name and a delete of
+    // the old. The upload goes first, while the delete is still owed, so the
+    // file on disk is taken over by its new name instead of removed.
+    let arriving: HashSet<String> =
+        heads.iter().filter(|e| !e.deleted).map(|e| e.path.0.to_lowercase()).collect();
+    let replaced = |e: &JournalEntry| e.deleted && arriving.contains(&e.path.0.to_lowercase());
+    heads.sort_by(|a, b| replaced(a).cmp(&replaced(b)).then_with(|| apply_order(a, b)));
     for entry in &heads {
         if ctx.cancelled() {
             return Ok(());
         }
         record_entry(ctx, entry, report)?;
     }
-    let pending = ctx.state.pending_pulls()?.len();
+    let mut pending = 0;
+    for entry in ctx.state.pending_pulls()? {
+        // A change behind a link stays owed until the link is gone, and must
+        // not hold up every other file until then.
+        if ctx.vault.on_disk(&entry.path)?.kind != EntryKind::Unfollowed {
+            pending += 1;
+        }
+    }
     if pending != 0 {
         bail!("{pending} remote changes are pending verification or a safe local write; sync will retry");
     }
@@ -263,9 +276,7 @@ fn apply_entry(
     if is_ignored(path) || ctx.config.declines(path) {
         return Ok(PullOutcome::Applied);
     }
-    let local = ctx.vault.read_opt(path)?;
     let st = ctx.state.file_state(path)?;
-    let baseline_hash = st.as_ref().and_then(|s| s.baseline_hash.clone());
     let announce = ctx.announce();
 
     // Echo/replay guard: we already hold exactly this rev and content (our own
@@ -288,6 +299,26 @@ fn apply_entry(
     {
         return Ok(PullOutcome::Applied);
     }
+
+    let found = ctx.vault.on_disk(path)?;
+    if found.kind == EntryKind::Unfollowed {
+        if ctx.vault.first_report_of_link(&path.0) {
+            (ctx.emit)(SyncEvent::Error(format!(
+                "{path} is behind a link, which sync does not follow; its remote change waits \
+                 until the link is gone"
+            )));
+        }
+        return Ok(PullOutcome::Deferred);
+    }
+    if found.kind != EntryKind::Missing && found.spelling != *path && entry.deleted {
+        return release_name(ctx, path, &found.spelling);
+    }
+    if found.kind != EntryKind::Directory && found.spelling != *path && !entry.deleted {
+        adopt_spelling(ctx, entry, &found, report)?;
+    }
+    let local = ctx.vault.read_opt(path)?;
+    let st = ctx.state.file_state(path)?;
+    let baseline_hash = st.as_ref().and_then(|s| s.baseline_hash.clone());
 
     if entry.deleted {
         // A tombstone for something we neither hold nor track: nothing to do.
@@ -390,6 +421,81 @@ fn apply_entry(
     Ok(PullOutcome::Applied)
 }
 
+/// Give the file or folder that `entry`'s path opens the spelling the server
+/// uses, on disk and in the state, so this disk's one file and the server's
+/// name for it agree before anything is read or written there.
+fn adopt_spelling(
+    ctx: &SyncContext,
+    entry: &JournalEntry,
+    found: &DiskEntry,
+    report: &mut CycleReport,
+) -> Result<()> {
+    let (path, real) = (&entry.path, &found.spelling);
+    // Synced under the pulled spelling but listed under another: the capitals
+    // were changed on this device and the push has yet to say so. The change is
+    // taken into the file as it is now spelled, and the push sends the rename.
+    if ctx.state.has_synced_under(&first_difference(path, real))? {
+        return Ok(());
+    }
+    let local = match found.kind {
+        EntryKind::File => ctx.vault.read_opt(real)?,
+        _ => None,
+    };
+    let mut kept = None;
+    if let Some(bytes) = local {
+        let last_synced = ctx.state.file_state(real)?.and_then(|s| s.baseline_hash);
+        let renamed = entry.hash.as_ref() == Some(&hash_bytes(&bytes))
+            || (last_synced.is_some() && last_synced == entry.hash)
+            || ctx.state.pending_pulls()?.iter().any(|e| e.deleted && e.path == *real);
+        if !renamed {
+            // Perhaps a second file whose name this disk cannot hold beside the
+            // first: its text stays here as a copy, and no delete is sent.
+            let copy = ctx.vault.write_conflict_copy(real, &bytes, &ctx.announce())?;
+            (ctx.emit)(SyncEvent::ConflictCopyCreated { original: real.clone(), copy });
+            report.conflicts += 1;
+            kept = Some(bytes);
+        }
+    }
+    if found.kind == EntryKind::File {
+        ctx.announce()(real);
+        ctx.announce()(path);
+    }
+    ctx.vault.respell(real, path, || {
+        // State first: after a crash before the rename, no row is left under
+        // the old name for a delete to match.
+        ctx.state.respell(real, path)?;
+        if let Some(bytes) = &kept {
+            ctx.state.record_synced(path, 0, bytes, path.is_markdown())?;
+        }
+        Ok(())
+    })?;
+    if found.kind == EntryKind::File {
+        ctx.landed(real);
+        ctx.landed(path);
+    }
+    Ok(())
+}
+
+/// `path` up to and including the first component `other` spells differently.
+fn first_difference(path: &VaultPath, other: &VaultPath) -> VaultPath {
+    let same = path.0.split('/').zip(other.0.split('/')).take_while(|(a, b)| a == b).count();
+    VaultPath(path.0.split('/').take(same + 1).collect::<Vec<_>>().join("/"))
+}
+
+/// Settle a delete of `path` when the file on disk is listed as `real`: that
+/// file is not the one deleted, so only the record of the old name goes.
+fn release_name(ctx: &SyncContext, path: &VaultPath, real: &VaultPath) -> Result<PullOutcome> {
+    ctx.state.remove_file_state(path)?;
+    // A file renamed along with its folder, which the server has never been sent
+    // under this name. Without a row the push sends it, so its text is not left
+    // on this disk alone.
+    let unsent = ctx.state.file_state(real)?.is_some_and(|s| s.rev == 0);
+    if unsent && !ctx.state.pending_pulls()?.iter().any(|e| e.path == *real) {
+        ctx.state.remove_file_state(real)?;
+    }
+    Ok(PullOutcome::Applied)
+}
+
 // ---- push ----------------------------------------------------------------
 
 /// Returns whether the server accepted anything: our own accepted writes are the
@@ -431,10 +537,12 @@ fn push(ctx: &SyncContext, report: &mut CycleReport) -> Result<bool> {
             tracked.push((path, st));
         }
     }
-    let missing: Vec<_> = tracked
-        .iter()
-        .filter(|(path, _)| !on_disk.contains(path) && !is_ignored(path))
-        .collect();
+    let mut missing = Vec::new();
+    for (path, st) in &tracked {
+        if !on_disk.contains(path) && !is_ignored(path) && is_gone(ctx, path)? {
+            missing.push((path, st));
+        }
+    }
     let limit = bulk_delete_limit(tracked.len());
     if missing.len() > limit && !ctx.config.allow_bulk_delete {
         // A vault that has mostly vanished is a symptom, and tombstones are the
@@ -456,9 +564,24 @@ fn push(ctx: &SyncContext, report: &mut CycleReport) -> Result<bool> {
         if ctx.cancelled() {
             break;
         }
-        accepted |= push_delete(ctx, path, st.rev, report)?;
+        // Each delete is a round trip, long enough for a file to come back.
+        if is_gone(ctx, path)? {
+            accepted |= push_delete(ctx, path, st.rev, report)?;
+        }
     }
     Ok(accepted)
+}
+
+/// Whether no file on disk is listed under exactly this name. A file listed
+/// under other capitals does not count, or a rename made here would never be
+/// sent; a path behind a link does, because what is there is not known.
+fn is_gone(ctx: &SyncContext, path: &VaultPath) -> Result<bool> {
+    let found = ctx.vault.on_disk(path)?;
+    Ok(match found.kind {
+        EntryKind::Unfollowed => false,
+        EntryKind::File => found.spelling != *path,
+        EntryKind::Missing | EntryKind::Directory => true,
+    })
 }
 
 fn push_one(
@@ -2319,5 +2442,594 @@ mod tests {
         assert_eq!(mac.read(day).as_deref(), Some(expected));
         assert!(mac.conflict_copies(day).is_empty());
         assert_eq!(s.head(&VaultPath::new(day)).unwrap().hash, Some(hash_bytes(expected.as_bytes())));
+    }
+
+    // ---- names that differ only by capitals ---------------------------------
+
+    fn put(c: &FakeClient, path: &str, base: Rev, body: &[u8]) {
+        let out = c.put_blob(&VaultPath::new(path), base, &hash_bytes(body), body).unwrap();
+        assert!(matches!(out, PutOutcome::Accepted { .. }), "{out:?}");
+    }
+
+    fn tombstone(c: &FakeClient, path: &str, base: Rev) {
+        let out = c.delete(&VaultPath::new(path), base).unwrap();
+        assert!(matches!(out, PutOutcome::Accepted { .. }), "{out:?}");
+    }
+
+    fn live(s: &FakeServer, path: &str) -> bool {
+        s.head(&VaultPath::new(path)).is_some_and(|h| !h.deleted)
+    }
+
+    /// The names in a folder as the disk spells them, lock sidecars left out.
+    fn names(d: &Device, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d.root.join(dir))
+            .map(|r| {
+                r.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|n| !n.ends_with(".kairn-lock"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Whether the temp folder's disk ignores capitals. The tests below need
+    /// one that does, and skip on one that tells capitals apart.
+    fn disk_ignores_capitals() -> bool {
+        let probe = std::env::temp_dir().join(format!(
+            "kairn-sync-CASE-{}-{}",
+            std::process::id(),
+            TAG.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::write(&probe, "").unwrap();
+        let lower = probe.file_name().unwrap().to_str().unwrap().to_lowercase();
+        let ignores = probe.with_file_name(lower).exists();
+        let _ = std::fs::remove_file(&probe);
+        if !ignores {
+            eprintln!("SKIPPED: needs a disk that ignores capitals; this one tells them apart");
+        }
+        ignores
+    }
+
+    /// Another device renames only the capitals of a file, as an upload of the
+    /// new name and then a delete of the old. `split` puts a cycle in between.
+    fn case_rename(ext: &str, split: bool) {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        let (old, new) = (format!("Notes/Idea.{ext}"), format!("Notes/idea.{ext}"));
+        put(&phone, &old, 0, b"the only copy\n");
+        mini.sync();
+        assert!(mini.exists(&old));
+        put(&phone, &new, 0, b"the only copy\n");
+        if split {
+            mini.sync();
+        }
+        tombstone(&phone, &old, 1);
+        mini.sync();
+        mini.sync();
+        assert_eq!(mini.read(&new).as_deref(), Some("the only copy\n"), "the only copy on this disk is gone");
+        assert!(live(&s, &new), "the server was told the renamed file is deleted");
+        assert!(!live(&s, &old));
+        assert_eq!(names(&mini, "Notes"), [format!("idea.{ext}")]);
+    }
+
+    #[test]
+    fn p01_case_rename_md_one_pull() {
+        case_rename("md", false);
+    }
+
+    #[test]
+    fn p01_case_rename_md_two_pulls() {
+        case_rename("md", true);
+    }
+
+    #[test]
+    fn p01_case_rename_png_one_pull() {
+        case_rename("png", false);
+    }
+
+    #[test]
+    fn p01_case_rename_png_two_pulls() {
+        case_rename("png", true);
+    }
+
+    /// The mount point of a small disk image that tells capitals apart, as an
+    /// iPhone's disk does, inside its own temp folder. Every test shares one.
+    /// Each child process started here can hold another test's file lock for an
+    /// instant, so a single shell attaches the disk, waits for this process to
+    /// end, then detaches it and removes the folder.
+    #[cfg(target_os = "macos")]
+    fn case_sensitive_disk() -> Result<PathBuf, String> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        static DISK: std::sync::OnceLock<Result<(PathBuf, Child), String>> = std::sync::OnceLock::new();
+        const SCRIPT: &str = r#"
+            hdiutil create -size 20m -fs 'Case-sensitive APFS' -volname kairn-sync-test "$1/disk.dmg" >/dev/null &&
+            hdiutil attach -nobrowse -mountpoint "$1/mount" "$1/disk.dmg" >/dev/null &&
+            echo ready && read -r _
+            hdiutil detach "$1/mount" >/dev/null || hdiutil detach -force "$1/mount" >/dev/null
+            rm -f "$1/disk.dmg"; rmdir "$1/mount" "$1"
+        "#;
+        DISK.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("kairn-sync-disk-{}", std::process::id()));
+            let mount = dir.join("mount");
+            std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
+            let mut shell = Command::new("/bin/sh")
+                .args(["-c", SCRIPT, "sh"])
+                .arg(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            BufReader::new(shell.stdout.take().unwrap()).read_line(&mut line).map_err(|e| e.to_string())?;
+            if line.trim() == "ready" { Ok((mount, shell)) } else { Err("hdiutil could not attach one".into()) }
+        })
+        .as_ref()
+        .map(|(mount, _)| mount.clone())
+        .map_err(Clone::clone)
+    }
+
+    /// A transport whose first `delete` is dropped by the network, so a
+    /// rename's upload and delete reach the server in different cycles.
+    #[cfg(target_os = "macos")]
+    struct DropFirstDelete {
+        inner: FakeClient,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Transport for DropFirstDelete {
+        fn changes(&self, since: crate::types::Seq, limit: u32) -> TransportResult<ChangesPage> {
+            self.inner.changes(since, limit)
+        }
+        fn get_blob(&self, path: &VaultPath, rev: Option<Rev>) -> TransportResult<Vec<u8>> {
+            self.inner.get_blob(path, rev)
+        }
+        fn put_blob(
+            &self,
+            path: &VaultPath,
+            base_rev: Rev,
+            hash: &ContentHash,
+            content: &[u8],
+        ) -> TransportResult<PutOutcome> {
+            self.inner.put_blob(path, base_rev, hash, content)
+        }
+        fn delete(&self, path: &VaultPath, base_rev: Rev) -> TransportResult<PutOutcome> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                return Err(TransportError::Network("dropped".into()));
+            }
+            self.inner.delete(path, base_rev)
+        }
+        fn ack(&self, cursor: crate::types::Seq) -> TransportResult<()> {
+            self.inner.ack(cursor)
+        }
+    }
+
+    /// Two real engines, one on a disk that tells capitals apart and one on a
+    /// disk that does not, with a plain rename on the first.
+    #[cfg(target_os = "macos")]
+    fn phone_engine_case_rename(old: &str, new: &str, files: &[&str], split: bool) {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let disk = match case_sensitive_disk() {
+            Ok(disk) => disk,
+            Err(error) => {
+                eprintln!("SKIPPED: no disk that tells capitals apart: {error}");
+                return;
+            }
+        };
+        let s = FakeServer::new();
+        let mini = Device::new(&s, "mini");
+        let mut phone = Device::with_transport(&s, "phone", |inner| {
+            Box::new(DropFirstDelete { inner, fired: (!split).into() })
+        });
+        let _ = std::fs::remove_dir_all(&phone.root);
+        phone.root = disk.join(format!("vault-{}", TAG.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&phone.root).unwrap();
+        phone.vault = VaultIo::new(&phone.root, "PHONE");
+        for f in files {
+            phone.write(f, "typed text\n");
+        }
+        phone.sync();
+        mini.sync();
+        assert!(!phone.exists(new), "this disk must tell the two names apart");
+        std::fs::rename(phone.root.join(old), phone.root.join(new)).unwrap();
+        assert_eq!(phone.try_sync().is_err(), split);
+        for _ in 0..4 {
+            mini.try_sync().ok();
+            phone.try_sync().ok();
+        }
+        let mut expected: Vec<String> = files
+            .iter()
+            .map(|f| f.strip_prefix(old).map_or_else(|| f.to_string(), |rest| format!("{new}{rest}")))
+            .collect();
+        expected.sort();
+        for device in [&phone, &mini] {
+            let left: Vec<String> = device
+                .vault
+                .scan()
+                .unwrap()
+                .into_iter()
+                .map(|f| f.path.0)
+                .filter(|p| device.read(p).as_deref() == Some("typed text\n"))
+                .collect();
+            assert_eq!(left, expected, "{}", device.root.display());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p01_real_phone_engine_note_one_pull() {
+        phone_engine_case_rename("Notes/Idea.md", "Notes/idea.md", &["Notes/Idea.md", "Notes/other.md"], false);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p01_real_phone_engine_note_two_pulls() {
+        phone_engine_case_rename("Notes/Idea.md", "Notes/idea.md", &["Notes/Idea.md", "Notes/other.md"], true);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p01_real_phone_engine_folder_one_pull() {
+        let files = ["Notes/Work/a.md", "Notes/Work/b.md", "Notes/Work/c.png", "Notes/z.md"];
+        phone_engine_case_rename("Notes/Work", "Notes/work", &files, false);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p01_real_phone_engine_folder_two_pulls() {
+        let files = ["Notes/Work/a.md", "Notes/Work/b.md", "Notes/Work/c.png", "Notes/z.md"];
+        phone_engine_case_rename("Notes/Work", "Notes/work", &files, true);
+    }
+
+    #[test]
+    fn p01_case_rename_on_the_mac_keeps_the_note() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let mini = Device::new(&s, "mini");
+        mini.write("Notes/Idea.md", "text\n");
+        mini.sync();
+        std::fs::rename(mini.root.join("Notes/Idea.md"), mini.root.join("Notes/idea.md")).unwrap();
+        mini.sync();
+        mini.sync();
+        assert!(live(&s, "Notes/idea.md"));
+        assert!(!live(&s, "Notes/Idea.md"), "the old name must still be deleted on the server");
+        assert_eq!(names(&mini, "Notes"), ["idea.md"]);
+        assert_eq!(mini.read("Notes/idea.md").as_deref(), Some("text\n"));
+    }
+
+    #[test]
+    fn p01_case_rename_against_a_local_edit() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        put(&phone, "Notes/Idea.md", 0, b"# Idea\none\n");
+        mini.sync();
+        let edited = "# Idea\none\nadded on the Mac\n";
+        mini.write("Notes/Idea.md", edited);
+        put(&phone, "Notes/idea.md", 0, b"# Idea\none\n");
+        tombstone(&phone, "Notes/Idea.md", 1);
+        for _ in 0..3 {
+            mini.sync();
+        }
+        assert_eq!(names(&mini, "Notes"), ["idea.md"], "the rename was undone, or left a second file");
+        assert_eq!(mini.read("Notes/idea.md").as_deref(), Some(edited));
+        assert!(!live(&s, "Notes/Idea.md"));
+        let head = s.head(&VaultPath::new("Notes/idea.md")).unwrap();
+        assert_eq!(head.hash, Some(hash_bytes(edited.as_bytes())), "the edit was not sent");
+    }
+
+    /// Two different files whose names differ only by capitals, which a disk
+    /// that tells capitals apart can hold and this one cannot.
+    fn two_names_one_file(ext: &str) {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        mini.sync();
+        let (upper, lower) = (format!("Notes/Idea.{ext}"), format!("Notes/idea.{ext}"));
+        put(&phone, &upper, 0, b"FIRST NOTE\n");
+        put(&phone, &lower, 0, b"SECOND NOTE\n");
+        let mut sizes = Vec::new();
+        for _ in 0..6 {
+            mini.sync();
+            sizes.push(s.journal_len());
+        }
+        let all: String = mini.vault.scan().unwrap().iter().filter_map(|f| mini.read(&f.path.0)).collect();
+        assert!(all.contains("FIRST NOTE") && all.contains("SECOND NOTE"), "one file's text is gone: {all:?}");
+        assert_eq!(sizes[4], sizes[5], "the journal does not settle: {sizes:?}");
+        assert_eq!((live(&s, &upper), live(&s, &lower)), (true, true), "both names must stay live on the server");
+    }
+
+    #[test]
+    fn p01_two_notes_differing_by_case_md() {
+        two_names_one_file("md");
+    }
+
+    #[test]
+    fn p01_two_notes_differing_by_case_png() {
+        two_names_one_file("png");
+    }
+
+    #[test]
+    fn a_second_name_arriving_later_keeps_the_unsent_edit_and_both_names() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        put(&phone, "Notes/Idea.md", 0, b"first\n");
+        mini.sync();
+        mini.write("Notes/Idea.md", "first\nnot sent yet\n");
+        put(&phone, "Notes/idea.md", 0, b"second\n");
+        mini.sync();
+        assert_eq!(mini.read("Notes/idea.md").as_deref(), Some("second\n"));
+        assert_eq!(mini.conflict_copies("Notes/Idea.md"), ["first\nnot sent yet\n"]);
+        put(&phone, "Notes/Idea.md", 1, b"first, edited\n");
+        mini.sync();
+        assert_eq!(mini.read("Notes/Idea.md").as_deref(), Some("first, edited\n"));
+        assert!(live(&s, "Notes/Idea.md") && live(&s, "Notes/idea.md"));
+        let settled = s.journal_len();
+        mini.sync();
+        assert_eq!(s.journal_len(), settled);
+    }
+
+    #[test]
+    fn a_crash_between_the_moved_rows_and_the_disk_rename_loses_nothing() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        let (old, new) = (VaultPath::new("Notes/Idea.md"), VaultPath::new("Notes/idea.md"));
+        put(&phone, &old.0, 0, b"one\n");
+        mini.sync();
+        mini.write(&old.0, "one\nnot sent yet\n");
+        put(&phone, &new.0, 0, b"one\n");
+        tombstone(&phone, &old.0, 1);
+        mini.state.respell(&old, &new).unwrap();
+        mini.sync();
+        assert_eq!(names(&mini, "Notes"), ["idea.md"]);
+        assert_eq!(mini.read(&new.0).as_deref(), Some("one\nnot sent yet\n"));
+        assert!(live(&s, &new.0) && !live(&s, &old.0));
+    }
+
+    #[test]
+    fn a_rename_made_here_and_not_sent_yet_survives_a_remote_edit_of_the_old_name() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        put(&phone, "Notes/Work/a.md", 0, b"one\n");
+        mini.sync();
+        std::fs::rename(mini.root.join("Notes/Work"), mini.root.join("Notes/work")).unwrap();
+        put(&phone, "Notes/Work/a.md", 1, b"one\ntwo\n");
+        put(&phone, "Notes/Work/new.md", 0, b"new\n");
+        mini.sync();
+        mini.sync();
+        assert_eq!(names(&mini, "Notes"), ["work"]);
+        assert_eq!(names(&mini, "Notes/work"), ["a.md", "new.md"]);
+        assert_eq!(mini.read("Notes/work/a.md").as_deref(), Some("one\ntwo\n"));
+        for name in ["a.md", "new.md"] {
+            assert!(live(&s, &format!("Notes/work/{name}")));
+            assert!(!live(&s, &format!("Notes/Work/{name}")));
+        }
+    }
+
+    #[test]
+    fn a_new_note_brings_its_folders_new_capitals_with_it() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        put(&phone, "Notes/Work/a.md", 0, b"a\n");
+        mini.sync();
+        put(&phone, "Notes/work/new.md", 0, b"new\n");
+        let before = s.journal_len();
+        mini.sync();
+        mini.sync();
+        assert_eq!(names(&mini, "Notes"), ["work"]);
+        assert_eq!(names(&mini, "Notes/work"), ["a.md", "new.md"]);
+        assert_eq!(s.journal_len(), before, "nothing was changed here, so nothing is sent");
+    }
+
+    #[test]
+    fn a_note_whose_new_name_never_arrived_is_sent_when_its_old_name_is_deleted() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        put(&phone, "Notes/Work/a.md", 0, b"a\n");
+        put(&phone, "Notes/Work/b.md", 0, b"b\n");
+        mini.sync();
+        put(&phone, "Notes/work/a.md", 0, b"a\n");
+        mini.sync();
+        tombstone(&phone, "Notes/Work/a.md", 1);
+        tombstone(&phone, "Notes/Work/b.md", 1);
+        mini.sync();
+        assert_eq!(names(&mini, "Notes/work"), ["a.md", "b.md"]);
+        assert!(live(&s, "Notes/work/a.md"));
+        assert!(live(&s, "Notes/work/b.md"), "the text is on this disk alone");
+    }
+
+    #[test]
+    fn p12_capitals_of_an_empty_folder() {
+        if !disk_ignores_capitals() {
+            return;
+        }
+        let s = FakeServer::new();
+        let mini = Device::new(&s, "mini");
+        mini.config.borrow_mut().publish_directories = true;
+        std::fs::create_dir_all(mini.root.join("Notes/Plans")).unwrap();
+        mini.sync();
+        std::fs::rename(mini.root.join("Notes/Plans"), mini.root.join("Notes/plans")).unwrap();
+        mini.sync();
+        assert_eq!(names(&mini, "Notes"), ["plans"]);
+    }
+
+    /// A transport that puts files back on disk while a delete is being sent.
+    struct RestoreOnDelete {
+        inner: FakeClient,
+        files: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    }
+
+    impl Transport for RestoreOnDelete {
+        fn changes(&self, since: crate::types::Seq, limit: u32) -> TransportResult<ChangesPage> {
+            self.inner.changes(since, limit)
+        }
+        fn get_blob(&self, path: &VaultPath, rev: Option<Rev>) -> TransportResult<Vec<u8>> {
+            self.inner.get_blob(path, rev)
+        }
+        fn put_blob(
+            &self,
+            path: &VaultPath,
+            base_rev: Rev,
+            hash: &ContentHash,
+            content: &[u8],
+        ) -> TransportResult<PutOutcome> {
+            self.inner.put_blob(path, base_rev, hash, content)
+        }
+        fn delete(&self, path: &VaultPath, base_rev: Rev) -> TransportResult<PutOutcome> {
+            for file in self.files.lock().unwrap().iter() {
+                std::fs::write(file, "text\n").unwrap();
+            }
+            self.inner.delete(path, base_rev)
+        }
+        fn ack(&self, cursor: crate::types::Seq) -> TransportResult<()> {
+            self.inner.ack(cursor)
+        }
+    }
+
+    #[test]
+    fn p12_delete_is_rechecked_before_it_is_sent() {
+        let s = FakeServer::new();
+        let files = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let restored = files.clone();
+        let mac = Device::with_transport(&s, "mac", move |inner| {
+            Box::new(RestoreOnDelete { inner, files: restored })
+        });
+        let paths = ["Notes/a.md", "Notes/b.md"];
+        *files.lock().unwrap() = paths.iter().map(|p| mac.root.join(p)).collect();
+        for path in paths {
+            mac.write(path, "text\n");
+        }
+        mac.sync();
+        for path in paths {
+            mac.delete(path);
+        }
+        mac.sync();
+        let still_live = paths.iter().filter(|p| live(&s, p)).count();
+        assert_eq!(still_live, 1, "a file already back on disk was deleted on the server");
+    }
+
+    // ---- links in the vault ---------------------------------------------------
+
+    /// Moves `rel` out of the vault and leaves a link to it in its place.
+    /// Returns where it went.
+    #[cfg(unix)]
+    fn swap_for_a_link(d: &Device, rel: &str) -> PathBuf {
+        let outside = d.root.with_extension("outside");
+        std::fs::rename(d.root.join(rel), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, d.root.join(rel)).unwrap();
+        outside
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p07_symlink_in_notes_stops_the_bridge() {
+        let s = FakeServer::new();
+        let mini = Device::new(&s, "mini");
+        mini.config.borrow_mut().publish_directories = true;
+        mini.write("Notes/a.md", "a\n");
+        mini.sync();
+        std::os::unix::fs::symlink(std::env::temp_dir(), mini.root.join("Notes/link")).unwrap();
+        mini.write("Notes/b.md", "b\n");
+        let result = mini.try_sync();
+        assert!(live(&s, "Notes/b.md"), "nothing leaves this device while the link exists: {result:?}");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(mini.errors().iter().any(|m| m.contains("Notes/link")), "{:?}", mini.errors());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p07_folder_replaced_by_a_link_is_not_a_delete() {
+        let s = FakeServer::new();
+        let mini = Device::new(&s, "mini");
+        mini.write("Notes/Work/a.md", "a\n");
+        mini.write("Notes/b.md", "b\n");
+        mini.sync();
+        let outside = swap_for_a_link(&mini, "Notes/Work");
+        let result = mini.try_sync();
+        let kept = live(&s, "Notes/Work/a.md");
+        let _ = std::fs::remove_dir_all(&outside);
+        assert!(kept, "every other device deletes the folder's notes: {result:?}");
+        assert!(live(&s, "Notes/b.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p07_after_the_swap_the_cycle_recovers() {
+        let s = FakeServer::new();
+        let mini = Device::new(&s, "mini");
+        mini.write("Notes/Work/a.md", "a\n");
+        mini.sync();
+        let outside = swap_for_a_link(&mini, "Notes/Work");
+        let results: Vec<_> = (0..4)
+            .map(|_| mini.try_sync().map(|_| ()).map_err(|e| e.to_string()))
+            .collect();
+        let _ = std::fs::remove_dir_all(&outside);
+        assert!(results[3].is_ok(), "{results:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_change_behind_a_link_waits_without_holding_up_the_rest() {
+        let s = FakeServer::new();
+        let phone = s.client("phone");
+        let mini = Device::new(&s, "mini");
+        mini.config.borrow_mut().publish_directories = true;
+        mini.write("Notes/Work/a.md", "a\n");
+        mini.sync();
+        let outside = swap_for_a_link(&mini, "Notes/Work");
+        put(&phone, "Notes/Work/a.md", 1, b"a\nedited\n");
+        put(&phone, "Notes/b.md", 0, b"b\n");
+        for _ in 0..3 {
+            mini.sync();
+        }
+        assert_eq!(mini.read("Notes/b.md").as_deref(), Some("b\n"));
+        assert_eq!(std::fs::read_to_string(outside.join("a.md")).unwrap(), "a\n", "written through the link");
+        assert_eq!(mini.errors().len(), 2, "each warning is given once: {:?}", mini.errors());
+        let catalog: crate::directories::Catalog =
+            serde_json::from_str(&mini.read(crate::directories::CATALOG).unwrap()).unwrap();
+        assert!(!catalog.retired.contains("Notes/Work"), "a folder behind a link is not gone");
+
+        std::fs::remove_file(mini.root.join("Notes/Work")).unwrap();
+        std::fs::rename(&outside, mini.root.join("Notes/Work")).unwrap();
+        mini.sync();
+        assert_eq!(mini.read("Notes/Work/a.md").as_deref(), Some("a\nedited\n"));
+        assert!(mini.state.pending_pulls().unwrap().is_empty());
     }
 }
