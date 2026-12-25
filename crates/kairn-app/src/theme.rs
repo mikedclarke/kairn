@@ -329,7 +329,7 @@ pub fn apply(settings: &Settings, notes_root: &Path, window: Option<&mut Window>
     // Styles must never carry a family the platform can't load: gpui's
     // resolve_font formats an error per missing family on every text run,
     // every frame, and on Linux the fallback walk pays that several times
-    // over before landing (GDL-710). Unset UI resolves here too — the old
+    // over before landing. Unset UI resolves here too — the old
     // .SystemUIFont default only exists on macOS.
     t.ui_font = Some(
         t.ui_font
@@ -419,8 +419,7 @@ fn loads_as_itself(family: &str, cx: &App) -> bool {
 /// two costs: gpui falls back per glyph with mismatched advance widths
 /// (on Linux the terminal renders with broken letter spacing rather than
 /// failing loudly), and every text run pays a formatted-error fallback
-/// walk in `resolve_font` on every frame (found pegging the ThinkPad,
-/// GDL-710).
+/// walk in `resolve_font` on every frame.
 pub fn resolve_fonts(cx: &App) {
     let installed: std::collections::HashSet<String> =
         cx.text_system().all_font_names().into_iter().collect();

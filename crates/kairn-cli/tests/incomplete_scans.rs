@@ -45,6 +45,7 @@ fn directory_errors_are_reported_in_json() {
         .arg("--root")
         .arg(vault.path())
         .args(["--json", "tasks"])
+        .env("KAIRN_CONFIG", vault.path().join("settings.json"))
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));

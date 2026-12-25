@@ -16,8 +16,11 @@ Rust stable via [rustup](https://rustup.rs); edition 2024 needs a 2025+ toolchai
 cargo run                    # the app (binary kairn-app)
 cargo run -p kairn-cli -- --help   # the kairn CLI
 cargo test --workspace       # all tests
-cargo fmt --all && cargo clippy --workspace   # before submitting
+cargo clippy --workspace     # before submitting
 ```
+
+Format only the lines you change; running the formatter over the whole workspace rewrites
+code your change does not touch.
 
 Platform setup (Linux package lists, fonts) is covered in the [README](README.md).
 

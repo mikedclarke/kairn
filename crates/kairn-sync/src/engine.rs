@@ -32,7 +32,7 @@ use crate::vaultio::VaultIo;
 /// `http` feature (which brings the actual listener) is compiled in.
 #[derive(Clone)]
 pub struct RemoteWakeConfig {
-    /// The server origin, e.g. `http://100.121.119.52:8787`. Plain HTTP on
+    /// The server origin, e.g. `http://100.64.0.1:8787`. Plain HTTP on
     /// purpose, the same terms as the HTTP transport.
     pub server_url: String,
     pub vault_id: String,

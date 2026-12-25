@@ -1339,12 +1339,12 @@ mod tests {
 
     #[test]
     fn suffixes_join_with_one_space_before_trailing_whitespace() {
-        assert_eq!(append_suffix("* call Sam", "→ GDL-42"), "* call Sam → GDL-42");
+        assert_eq!(append_suffix("* call Sam", "→ ABC-42"), "* call Sam → ABC-42");
         // A suffix bringing its own whitespace is taken verbatim.
         assert_eq!(append_suffix("* call Sam", "  (twice)"), "* call Sam  (twice)");
         // Trailing whitespace is content (markdown hard breaks): the suffix
         // lands before it.
-        assert_eq!(append_suffix("* call Sam  ", "→ GDL-42"), "* call Sam → GDL-42  ");
+        assert_eq!(append_suffix("* call Sam  ", "→ ABC-42"), "* call Sam → ABC-42  ");
     }
 
     /// A throwaway notes folder with the Kairn layout, removed on drop.

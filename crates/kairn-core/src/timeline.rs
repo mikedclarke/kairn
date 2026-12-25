@@ -1,5 +1,5 @@
 //! Time-blocked lines of a daily note, for the day's timeline pill row:
-//! `09:00 gerrards checks`, `14:00-15:30 call`, `2:30pm review`.
+//! `09:00 acme checks`, `14:00-15:30 call`, `2:30pm review`.
 
 use std::ops::Range;
 
@@ -331,9 +331,9 @@ mod tests {
     #[test]
     fn labels_drop_refs_and_bookkeeping() {
         let blocks = time_blocks(
-            "* [x] 09:00 gerrards checks >2026-08-07 @done(2026-08-07 09:40) #ops\n",
+            "* [x] 09:00 acme checks >2026-08-07 @done(2026-08-07 09:40) #ops\n",
         );
-        assert_eq!(blocks[0].label, "gerrards checks #ops");
+        assert_eq!(blocks[0].label, "acme checks #ops");
         // The am suffix is not stolen from a following word.
         let blocks = time_blocks("* 9:30amber alert\n");
         assert_eq!(blocks[0].start, t(9, 30));

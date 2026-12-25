@@ -17,16 +17,19 @@ is the curated one.
 
 ## Cutting a release
 
-1. Curate `release-notes/UNRELEASED.md`: rewrite to the copy rules, drop empty sections.
-2. Bump `version` in the root `Cargo.toml` (`[workspace.package]`) and run
+1. Run `scripts/check.sh` on `dev` and go on only when it passes. It checks that the tree
+   is clean and level with `origin/dev`, runs every test, searches for text that must not
+   be public, and checks that the version agrees everywhere it is written.
+2. Curate `release-notes/UNRELEASED.md`: rewrite to the copy rules, drop empty sections.
+3. Bump `version` in the root `Cargo.toml` (`[workspace.package]`) and run
    `cargo build` so `Cargo.lock` picks it up.
-3. Move the curated notes to `release-notes/<version>.md` and reset `UNRELEASED.md` to
+4. Move the curated notes to `release-notes/<version>.md` and reset `UNRELEASED.md` to
    its empty template.
-4. Prepend the same notes to `CHANGELOG.md` under a `## <version> (YYYY-MM-DD)` heading.
-5. Build the artifacts (see Packaging below).
-6. Commit as `release: <version>` on `dev`, merge `dev` into `main`, tag that commit
+5. Prepend the same notes to `CHANGELOG.md` under a `## <version> (YYYY-MM-DD)` heading.
+6. Build the artifacts (see Packaging below).
+7. Commit as `release: <version>` on `dev`, merge `dev` into `main`, tag that commit
    `v<version>`, and push `main`, `dev`, and the tag.
-7. Create a GitHub release from the tag with the notes as the body, attaching the
+8. Create a GitHub release from the tag with the notes as the body, attaching the
    `.dmg`, `.AppImage`, and `.deb`.
 
 Versions are semver-shaped but pre-1.0: each release normally bumps the patch digit by

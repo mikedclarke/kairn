@@ -12,14 +12,13 @@ XCFramework, `KairnFFI`, built from this workspace via UniFFI.
   three-way merge/`reconcile` path), line/span parsing for styling, task
   toggling and rescheduling, and the vault's daily-note naming.
 - **kairn-sync** — the sync value types the phone's background handlers consume
-  (`SyncCycleReport`, `SyncEngineStatus`, `FfiSyncEvent`). These are designed in
-  now so the live engine object slots into this same framework with the concrete
-  transport, not a second bridge. kairn-sync is already compiled into
-  the iOS slices today.
+  (`SyncCycleReport`, `SyncEngineStatus`, `FfiSyncEvent`), and the live sync
+  engine itself: `FfiSyncEngine` runs the sync cycle over HTTP, on demand or from
+  a background worker, and reports events to the app through `SyncEventListener`.
 
 The wrappers hold no logic of their own beyond mapping types across the FFI, so
 every invariant stays in the crate that owns it. The desktop app links
-kairn-core and kairn-sync natively and never touches `kairn-ffi`.
+kairn-core natively; it does not include kairn-sync and never touches `kairn-ffi`.
 
 ### Offsets
 

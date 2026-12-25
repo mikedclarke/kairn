@@ -35,7 +35,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// until [`Transport::reset_connections`] swaps it for a fresh one.
 pub struct HttpTransport {
     agent: Mutex<ureq::Agent>,
-    /// The server origin with no trailing slash, e.g. `http://100.121.119.52:8787`.
+    /// The server origin with no trailing slash, e.g. `http://100.64.0.1:8787`.
     base: String,
     vault: String,
     token: String,

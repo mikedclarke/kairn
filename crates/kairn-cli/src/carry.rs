@@ -151,10 +151,10 @@ mod tests {
 
     #[test]
     fn italic_and_underscore_headers_count_too() {
-        // 2026-09-02: a `*Gerrards Pending Sessions*` header was left behind
-        // by the carry while its tasks moved, because only `**bold**` counted.
+        // A header such as `*Acme Pending Sessions*` must count as well as a
+        // `**bold**` one, or the carry leaves it behind when its tasks move.
         assert!(is_group_header("**Clients**"));
-        assert!(is_group_header("*Gerrards Pending Sessions*"));
+        assert!(is_group_header("*Acme Pending Sessions*"));
         assert!(is_group_header("__Admin__"));
         assert!(is_group_header("_Admin_"));
         assert!(is_group_header("  *Indented*  "));
@@ -167,12 +167,12 @@ mod tests {
         assert!(!is_group_header("**"));
         assert!(!is_group_header("*"));
         assert!(!is_group_header("* *"));
-        let lines = vec!["*Gerrards Pending Sessions*", "* one", "* two"];
+        let lines = vec!["*Acme Pending Sessions*", "* one", "* two"];
         assert_eq!(
             group_header(&lines, 2).as_deref(),
-            Some("*Gerrards Pending Sessions*")
+            Some("*Acme Pending Sessions*")
         );
-        assert!(header_now_empty(&["*Gerrards Pending Sessions*", ""], 0));
+        assert!(header_now_empty(&["*Acme Pending Sessions*", ""], 0));
     }
 
     #[test]
