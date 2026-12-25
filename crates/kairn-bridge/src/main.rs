@@ -91,7 +91,7 @@ const FIRST_CYCLE_WARN: Duration = Duration::from_secs(90);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
 
     let notes = args
         .notes
@@ -102,24 +102,12 @@ fn main() -> Result<()> {
     }
 
     let token = resolve_token(&args)?;
-    let state_db = resolve_state_db(&args)?;
+    args.state_db = Some(resolve_state_db(&args)?);
+    args.notes = notes.clone();
 
     let transport = HttpTransport::new(args.server.clone(), args.vault.clone(), token);
     let engine = SyncEngine::new(
-        EngineConfig {
-            publish_directories: args.publish_directories,
-            vault_root: notes.clone(),
-            state_db,
-            device_label: args.device_label.clone(),
-            server_url: Some(args.server.clone()),
-            vault_id: Some(args.vault.clone()),
-            allow_bulk_delete: args.allow_bulk_delete,
-            // The bridge drives its own poll loop below rather than
-            // the engine's worker, so the freshness socket has nothing to wake.
-            remote_wake: None,
-            // The bridge holds the whole vault: it declines nothing.
-            local_ignore: Vec::new(),
-        },
+        engine_config(&args),
         Box::new(transport),
         Box::new(on_event),
     )
@@ -202,6 +190,30 @@ fn main() -> Result<()> {
 
     log("bridge stopping");
     Ok(())
+}
+
+/// The engine settings for `args`, whose notes folder and state DB `main` has
+/// already resolved.
+fn engine_config(args: &Args) -> EngineConfig {
+    EngineConfig {
+        publish_directories: args.publish_directories,
+        vault_root: args.notes.clone(),
+        state_db: args
+            .state_db
+            .clone()
+            .expect("the state DB is resolved before the engine is configured"),
+        device_label: args.device_label.clone(),
+        server_url: Some(args.server.clone()),
+        vault_id: Some(args.vault.clone()),
+        allow_bulk_delete: args.allow_bulk_delete,
+        // The bridge drives its own poll loop rather than the engine's worker,
+        // so the freshness socket has nothing to wake.
+        remote_wake: None,
+        // Appended to all day, and every upload stores the whole file again on
+        // the server. The rule matches this exact path, so it holds only while
+        // the log keeps one fixed name.
+        local_ignore: vec![".kairn/activity.jsonl".to_owned()],
+    }
 }
 
 /// How long to wait before the next cycle: the poll interval while things work,
@@ -294,5 +306,23 @@ mod tests {
         // A revoked token retries every five minutes, not every three seconds.
         assert_eq!(backoff(base, 20), MAX_BACKOFF);
         assert_eq!(backoff(base, u32::MAX), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn the_bridge_declines_the_activity_log() {
+        let args = Args::parse_from([
+            "kairn-bridge",
+            "--notes",
+            "/vault",
+            "--server",
+            "http://localhost:8787",
+            "--state-db",
+            "/state/default.db",
+        ]);
+        let declined = engine_config(&args).local_ignore;
+        assert!(
+            declined.iter().any(|p| p == ".kairn/activity.jsonl"),
+            "declined paths: {declined:?}"
+        );
     }
 }

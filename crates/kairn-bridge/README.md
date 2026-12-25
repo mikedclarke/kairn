@@ -112,6 +112,12 @@ another machine:
 > Then add that binary under System Settings → Privacy & Security → Full Disk
 > Access and restart the agent. The bridge warns in its log if a first cycle has
 > not finished within 90 seconds, which is what this looks like.
+>
+> For a bridge installed at `~/kairn-bridge/kairn-bridge`,
+> [`deploy/deploy.sh`](deploy/deploy.sh) does the whole redeploy: build, sign,
+> install, restart, then print the version and the end of the log. Run it from a
+> normal Terminal window, because signing needs your login keychain; set
+> `KAIRN_SIGN_ID` to your own identity.
 
 
 Template — fill in the absolute paths (`launchd` does not expand `~`), drop it at
