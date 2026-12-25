@@ -16,6 +16,8 @@ mod settings_dialog;
 mod sidebar;
 mod theme;
 mod terminal_clipboard;
+#[cfg(test)]
+mod test_support;
 mod ui;
 mod vault_state;
 mod workspace;

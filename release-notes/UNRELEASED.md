@@ -28,3 +28,19 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 - A blank day's template is fitted into the real note when it arrives, instead of doubling its headings.
 - Edits to neighbouring lines both stand when a note changes from outside while you type.
 - A line you delete stays deleted when another line is added next to it.
+- Closing the switcher, quick capture or a menu gives the keyboard back to where you were typing.
+- Opening a note or a day from the switcher puts the cursor in it.
+- Shortcuts work as soon as Kairn opens, after a layout change, and after the Back row in Settings.
+- The Back row in Settings saves the open note first, as Escape does.
+- Typing an accent with Option and a letter no longer crashes Kairn.
+- An accent left half typed is saved.
+- Notes are saved at least every five seconds while you type without a pause.
+- Quitting from the Dock, logging out or restarting saves the open note.
+- Dragging a timeline block late in the day, or one that fills the day, no longer crashes Kairn.
+- A timeline block that runs past midnight keeps its length when moved and is drawn to the end of the day.
+- Sending a line to Reminders or Calendar twice, or holding the keys down, creates one entry and removes one line.
+- Sending a line to Reminders or Calendar no longer crashes Kairn when the next line starts with a similar emoji or quote mark.
+- When a note cannot be saved but its text is in a recovery copy, you can choose to leave anyway.
+- A note that another program is writing at that moment is tried again before an error is shown.
+- A link in a note that is not a web or mail address asks before it opens.
+- Quitting no longer types Return and Ctrl+D into open terminals.

@@ -1247,14 +1247,13 @@ impl Render for SettingsEditor {
                             .bg(t.bg)
                             .child("esc"),
                     )
+                    .debug_selector(|| "settings-back".into())
                     .on_click(cx.listener(|this, _, window, cx| {
-                        // Apply from this side: collect here, hand the patch
-                        // to the workspace, never re-enter this entity.
-                        let patch = this.collect_patch(cx);
-                        let _ = this.workspace.update(cx, |ws, cx| {
-                            ws.settings_view = None;
-                            ws.apply_settings(patch, window, cx);
-                            cx.notify();
+                        // Closing reads this page for its edits, so it has to
+                        // wait until this click has let go of it.
+                        let workspace = this.workspace.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = workspace.update(cx, |ws, cx| ws.close_settings(window, cx));
                         });
                     })),
             )

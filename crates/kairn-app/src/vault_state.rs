@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Days, Local, NaiveDate, Timelike};
-use gpui::{AppContext as _, Context, Focusable as _, Task, Window};
+use gpui::{
+    AppContext as _, Context, Focusable as _, PromptButton, PromptLevel, Task, Window,
+};
 use gpui_component::WindowExt;
 use kairn_core as notes;
 use kairn_core::TaskQuery;
 
-use crate::workspace::{LayoutMode, PaneView, Workspace};
+use crate::workspace::{LayoutMode, Leaving, PaneView, Workspace};
 
 /// Paths this instance just wrote, with when and a hash of what was
 /// written: the file watcher uses it to skip reload storms caused by our
@@ -54,17 +56,6 @@ fn line_start_offset(text: &str, line_idx: usize) -> usize {
 
 fn minutes_of(t: chrono::NaiveTime) -> i32 {
     (t.hour() * 60 + t.minute()) as i32
-}
-
-/// The clock time `min` minutes into the day, clamped to the day.
-fn time_of(min: i32) -> chrono::NaiveTime {
-    let min = min.clamp(0, 23 * 60 + 59) as u32;
-    chrono::NaiveTime::from_hms_opt(min / 60, min % 60, 0).expect("clamped to a valid time")
-}
-
-/// `min` rounded to the nearest 5-minute mark.
-fn snap5(min: i32) -> i32 {
-    (min + 2).div_euclid(5) * 5
 }
 
 fn file_hash(path: &Path) -> Option<u64> {
@@ -180,6 +171,7 @@ impl Workspace {
 
     fn select_period(&mut self, view: PaneView, day: NaiveDate, cx: &mut Context<Self>) {
         if !self.flush_note_editor(cx) {
+            self.stopped_leaving(Leaving::Go(view, day), cx);
             return;
         }
         // The mini calendar reads cal_offset in the shown view's unit
@@ -198,6 +190,7 @@ impl Workspace {
     pub fn open_note(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let was_open = self.view == PaneView::Note(path.clone());
         if !self.flush_note_editor(cx) {
+            self.stopped_leaving(Leaving::Go(PaneView::Note(path), self.selected_day), cx);
             return;
         }
         // The flush may have just renamed this very note to its typed title
@@ -215,6 +208,7 @@ impl Workspace {
 
     pub fn open_task_view(&mut self, query: TaskQuery, cx: &mut Context<Self>) {
         if !self.flush_note_editor(cx) {
+            self.stopped_leaving(Leaving::Go(PaneView::Tasks(query), self.selected_day), cx);
             return;
         }
         self.view = PaneView::Tasks(query);
@@ -330,7 +324,7 @@ impl Workspace {
                     this.open_wiki_link_quiet(&title, cx);
                 }
                 NoteEditorEvent::OpenDate(date) => this.select_day(*date, cx),
-                NoteEditorEvent::OpenUrl(url) => cx.open_url(url),
+                NoteEditorEvent::OpenUrl(url) => this.open_note_link(url, cx),
                 NoteEditorEvent::BlockDropped { ranges, position } => {
                     this.on_block_dropped(ranges.clone(), *position, cx);
                 }
@@ -622,28 +616,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The drag's provisional times at its current pointer position,
-    /// snapped to 5 minutes. A move keeps the block's length (and an
-    /// endless block stays endless); a resize keeps the start and drags
-    /// the end, never shorter than 15 minutes.
+    /// The drag's provisional times at its current pointer position.
     pub(crate) fn timeline_drag_times(
         &self,
         drag: &crate::workspace::TimelineDrag,
     ) -> (chrono::NaiveTime, Option<chrono::NaiveTime>) {
-        const LAST: i32 = 23 * 60 + 55;
         let Some(pointer_min) = self.timeline_pointer_minutes(drag.position.y) else {
             return (drag.start, drag.end);
         };
-        let start_min = minutes_of(drag.start);
-        if drag.resize {
-            let end = snap5(pointer_min).clamp(start_min + 15, LAST);
-            (drag.start, Some(time_of(end)))
-        } else {
-            let dur = drag.end.map(|e| (minutes_of(e) - start_min).max(5));
-            let start = snap5(pointer_min - drag.grab_offset_min)
-                .clamp(0, LAST - dur.unwrap_or(0));
-            (time_of(start), dur.map(|d| time_of(start + d)))
-        }
+        notes::drag_times(drag.start, drag.end, drag.resize, pointer_min, drag.grab_offset_min)
     }
 
     pub(crate) fn on_timeline_drag_move(
@@ -1039,6 +1020,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.flush_note_editor(cx) {
+            self.stopped_leaving(Leaving::Go(PaneView::Library(path), self.selected_day), cx);
             return;
         }
         self.view = PaneView::Library(path.clone());
@@ -1157,6 +1139,35 @@ impl Workspace {
                 });
             });
         }
+    }
+
+    /// Open the address behind a link in a note: a web or mail address at
+    /// once, anything else only after the user has seen it whole and agreed.
+    fn open_note_link(&self, url: &str, cx: &mut Context<Self>) {
+        if notes::opens_without_asking(url) {
+            cx.open_url(url);
+            return;
+        }
+        let Some(win) = cx.active_window() else { return };
+        let url = url.to_owned();
+        cx.defer(move |cx| {
+            let _ = win.update(cx, |_, window, cx| {
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    "Open this link?",
+                    Some(&format!("This link can open a file or another application.\n\n{url}")),
+                    &[PromptButton::cancel("Cancel"), PromptButton::new("Open link")],
+                    cx,
+                );
+                window
+                    .spawn(cx, async move |cx| {
+                        if matches!(answer.await, Ok(1)) {
+                            let _ = cx.update(|_, cx| cx.open_url(&url));
+                        }
+                    })
+                    .detach();
+            });
+        });
     }
 
     /// Keep the text editor in step after a reload: drop it (saving first)

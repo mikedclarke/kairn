@@ -915,13 +915,23 @@ impl Workspace {
         )
     }
 
-    fn render_save_error(
+    /// The box over a document that could not be saved. When that stopped the
+    /// user leaving, and their text is safe in a recovery copy, it offers to
+    /// leave anyway.
+    pub(crate) fn render_save_error(
         &self,
         t: &KairnTheme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let error = self.note_editor.as_ref().and_then(|ed| ed.read(cx).lifecycle.error())
-            .or_else(|| self.library_text.as_ref().and_then(|ed| ed.lifecycle.error()))?;
+        let failing = self.failing_save(cx)?;
+        let error = failing.error()?.to_owned();
+        let can_leave = self.can_leave_anyway(cx);
+        let advice = if can_leave {
+            "Save again, or leave anyway without saving: the recovery copy keeps this text."
+        } else {
+            "Your edits are still open. Save again before leaving this note."
+        };
+        let hover = t.accent;
         Some(
             div()
                 .mb(px(10.))
@@ -933,11 +943,24 @@ impl Workspace {
                 .bg(t.amber.opacity(0.08))
                 .text_size(t.ui_px(12.))
                 .text_color(t.text)
-                .child(error.to_owned())
-                .child(
-                    div().mt(px(4.))
-                        .child("Your edits are still open. Save again before leaving this note."),
-                ),
+                .child(error)
+                .child(div().mt(px(4.)).child(advice))
+                .when(can_leave, |d| {
+                    d.child(
+                        h_flex().mt(px(4.)).text_size(t.ui_px(11.5)).child(
+                            div()
+                                .id("leave-anyway")
+                                .debug_selector(|| "leave-anyway".into())
+                                .text_color(t.dim)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(hover))
+                                .child("Leave anyway")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.leave_anyway(window, cx);
+                                })),
+                        ),
+                    )
+                }),
         )
     }
 

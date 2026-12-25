@@ -143,6 +143,24 @@ fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The keyboard's way into the terminal. The library's own writer types a
+/// newline and an end-of-file into the terminal when it is dropped, which a
+/// quitting app would do to every running program, so on Unix this is a plain
+/// copy of the descriptor. The programs still end at quit: the kernel hangs
+/// up a session once the last descriptor on its terminal closes.
+#[cfg(unix)]
+fn pty_writer(master: &(dyn MasterPty + Send)) -> Result<Box<dyn std::io::Write + Send>> {
+    let fd = master.as_raw_fd().context("the PTY has no descriptor")?;
+    // SAFETY: `master` owns the descriptor and is borrowed for the whole call.
+    let copy = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    Ok(Box::new(std::fs::File::from(copy)))
+}
+
+#[cfg(not(unix))]
+fn pty_writer(master: &(dyn MasterPty + Send)) -> Result<Box<dyn std::io::Write + Send>> {
+    master.take_writer()
+}
+
 pub fn spawn(
     id: u64,
     kind: SessionKind,
@@ -178,7 +196,7 @@ pub fn spawn(
     let shell_pid = child.process_id();
     drop(pair.slave);
 
-    let writer = pair.master.take_writer().context("PTY writer")?;
+    let writer = pty_writer(&*pair.master).context("PTY writer")?;
     let reader = pair.master.try_clone_reader().context("PTY reader")?;
     let master = Arc::new(Mutex::new(pair.master));
     let killer = child.clone_killer();
@@ -262,4 +280,62 @@ pub fn spawn(
         _exit_task: exit_task,
         shell_pid,
     })
+}
+
+#[cfg(test)]
+impl Session {
+    /// A session with a terminal on screen and no program behind it.
+    pub(crate) fn idle(id: u64, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        #[derive(Debug)]
+        struct NoChild;
+        impl ChildKiller for NoChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(NoChild)
+            }
+        }
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let config = TerminalConfig::default();
+        Session {
+            id,
+            kind: SessionKind::Local,
+            display_name: "idle".into(),
+            title: SharedString::default(),
+            busy: false,
+            view: cx.new(|cx| {
+                TerminalView::new(std::io::sink(), std::io::empty(), config, window, cx)
+            }),
+            master: Arc::new(Mutex::new(pair.master)),
+            killer: Box::new(NoChild),
+            _exit_task: Task::ready(()),
+            shell_pid: None,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    #[test]
+    fn dropping_the_writer_types_nothing_into_the_terminal() {
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(pair.master.tty_name().unwrap())
+            .unwrap();
+        let mut writer = pty_writer(&*pair.master).unwrap();
+        writer.write_all(b"ls\n").unwrap();
+        let mut typed = [0u8; 8];
+        assert_eq!(slave.read(&mut typed).unwrap(), 3, "typing still arrives");
+        drop(writer);
+        let got = slave.read(&mut typed);
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
 }

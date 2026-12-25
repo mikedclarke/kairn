@@ -87,10 +87,11 @@ impl Workspace {
             Some(date) => self.select_day(date, cx),
             None => self.open_note(hit.path.clone(), cx),
         }
-        self.close_overlays(window, cx);
+        self.close_overlays_into_document(window, cx);
     }
 
     pub fn open_picker(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_focus(window, cx);
         self.overlay = Some(Overlay::Picker { pos });
         // The picker has no input of its own to take focus, so focus the
         // overlay layer itself: Escape then dispatches through the
@@ -105,6 +106,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_focus(window, cx);
         self.overlay = Some(Overlay::Sessions { pos });
         self.overlay_focus.focus(window);
         cx.notify();
@@ -116,17 +118,54 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_focus(window, cx);
         self.overlay = Some(Overlay::NotesMenu { pos });
         self.overlay_focus.focus(window);
         cx.notify();
     }
 
-    /// Close whichever overlay is open. Dropping the enum drops the
-    /// overlay's input and subscription with it.
+    /// Note what has the keyboard before an overlay takes it. One overlay
+    /// replacing another keeps what the first one noted.
+    fn remember_focus(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.overlay.is_none() {
+            self.focus_before_overlay = window.focused(cx);
+        }
+    }
+
+    /// Close whichever overlay is open and give the keyboard back to what had
+    /// it, or to the document when that is no longer drawn. Dropping the enum
+    /// drops the overlay's input and subscription with it.
     pub fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.focus_before_overlay.take();
+        if self.overlay.take().is_none() {
+            return;
+        }
+        match before.filter(|had_focus| self.focus_handle.contains(had_focus, window)) {
+            Some(had_focus) => window.focus(&had_focus),
+            None => self.focus_document(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Close the overlay that opened a document and put the keyboard in it.
+    fn close_overlays_into_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_before_overlay = None;
         if self.overlay.take().is_some() {
-            self.focus_active_terminal(window, cx);
+            self.focus_document(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Switch to a session picked in an overlay; its terminal keeps the
+    /// keyboard.
+    fn pick_session(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_session(idx, window, cx);
+        if self.terminal_has_focus(window, cx) {
+            self.focus_before_overlay = None;
+            self.overlay = None;
+            cx.notify();
+        } else {
+            self.close_overlays(window, cx);
         }
     }
 
@@ -135,6 +174,7 @@ impl Workspace {
             self.close_overlays(window, cx);
             return;
         }
+        self.remember_focus(window, cx);
         // A fresh input each open: empty value, no stale state.
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Capture to today's note…")
@@ -254,6 +294,7 @@ impl Workspace {
         if matches!(self.overlay, Some(Overlay::Switcher { .. })) {
             self.close_overlays(window, cx);
         } else {
+            self.remember_focus(window, cx);
             // A fresh search input each open: empty query, no stale results.
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Search notes, days, and library…")
@@ -343,13 +384,13 @@ impl Workspace {
                                 if *secondary {
                                     this.layout = LayoutMode::Split;
                                 }
-                                this.close_overlays(window, cx);
+                                this.close_overlays_into_document(window, cx);
                                 return;
                             }
                             if let Some((hit, from_library)) = hit {
                                 if from_library {
                                     this.open_library_file(hit.path.clone(), window, cx);
-                                    this.close_overlays(window, cx);
+                                    this.close_overlays_into_document(window, cx);
                                 } else {
                                     this.open_search_hit(&hit, window, cx);
                                 }
@@ -367,8 +408,7 @@ impl Workspace {
                                     notes::fuzzy_score(&query, &s.label()).is_some()
                                 })
                             {
-                                this.activate_session(i, window, cx);
-                                this.close_overlays(window, cx);
+                                this.pick_session(i, window, cx);
                             }
                         }
                         _ => {}
@@ -649,8 +689,7 @@ impl Workspace {
                     })),
             );
             menu = menu.child(row.on_click(cx.listener(move |this, _, window, cx| {
-                this.activate_session(i, window, cx);
-                this.close_overlays(window, cx);
+                this.pick_session(i, window, cx);
             })));
         }
 
@@ -719,7 +758,7 @@ impl Workspace {
                 picker_item(t, "notes-menu-note", cx)
                     .child("New note…")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.overlay = None;
+                        this.close_overlays(window, cx);
                         this.prompt_new_note(notes_dir.clone(), window, cx);
                     })),
             )
@@ -727,7 +766,7 @@ impl Workspace {
                 picker_item(t, "notes-menu-folder", cx)
                     .child("New folder…")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.overlay = None;
+                        this.close_overlays(window, cx);
                         this.prompt_new_folder(folder_dir.clone(), window, cx);
                     })),
             );
@@ -818,7 +857,7 @@ impl Workspace {
                         .child(div().text_size(px(11.)).text_color(t.faint).child("jump to day"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_day(date, cx);
-                            this.close_overlays(window, cx);
+                            this.close_overlays_into_document(window, cx);
                         })),
                 );
             }
@@ -850,8 +889,7 @@ impl Workspace {
                             )
                             .child(div().flex_1().child(session.label()))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_session(i, window, cx);
-                                this.close_overlays(window, cx);
+                                this.pick_session(i, window, cx);
                             })),
                     );
                 }
@@ -926,7 +964,7 @@ impl Workspace {
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_library_file(path.clone(), window, cx);
-                            this.close_overlays(window, cx);
+                            this.close_overlays_into_document(window, cx);
                         })),
                 );
             }
@@ -978,8 +1016,7 @@ impl Workspace {
                         .child(div().flex_1().child(session.label()))
                         .child(div().text_size(px(11.)).text_color(t.faint).child(meta))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.activate_session(i, window, cx);
-                            this.close_overlays(window, cx);
+                            this.pick_session(i, window, cx);
                         })),
                 );
             }
@@ -995,7 +1032,7 @@ impl Workspace {
                     .child(div().text_size(px(11.)).text_color(t.faint).child("today"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_day(today_day, cx);
-                        this.close_overlays(window, cx);
+                        this.close_overlays_into_document(window, cx);
                     })),
             )
             .child(

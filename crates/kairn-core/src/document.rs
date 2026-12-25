@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::{NoteBuffer, NoteLock, PositionMap, RecoverySnapshot, TextSave};
 
@@ -7,6 +8,7 @@ pub struct DocumentLifecycle {
     recovery_dir: PathBuf,
     recovery: RecoverySnapshot,
     error: Option<String>,
+    recovered: bool,
 }
 
 pub struct DocumentChange {
@@ -35,6 +37,7 @@ impl DocumentLifecycle {
             recovery_dir,
             recovery: RecoverySnapshot::default(),
             error: None,
+            recovered: false,
         }
     }
 
@@ -42,8 +45,21 @@ impl DocumentLifecycle {
         self.error.as_deref()
     }
 
+    /// Whether the text of the failure [`Self::error`] describes was written
+    /// to a recovery copy.
+    pub fn recovered(&self) -> bool {
+        self.recovered
+    }
+
+    fn clear_failure(&mut self) {
+        self.error = None;
+        self.recovered = false;
+    }
+
     pub fn preserve_failure(&mut self, path: &Path, content: &str, reason: &str) -> bool {
-        let message = match self.recovery.preserve(&self.recovery_dir, path, content) {
+        let preserved = self.recovery.preserve(&self.recovery_dir, path, content);
+        self.recovered = preserved.is_ok();
+        let message = match preserved {
             Ok(copy) => format!("{reason}. Recovery copy: {}", copy.display()),
             Err(error) => {
                 format!("{reason}. Recovery also failed: {error}. Keep this document open.")
@@ -65,7 +81,7 @@ impl DocumentLifecycle {
         match reconcile(path, buffer, disk, cursor, crlf) {
             Ok(change) => {
                 if change.conflict_copy.is_some() || !buffer.is_dirty() {
-                    self.error = None;
+                    self.clear_failure();
                 }
                 Some(change)
             }
@@ -101,7 +117,7 @@ impl DocumentLifecycle {
             if !buffer.is_dirty() {
                 return Ok(());
             }
-            let lock = NoteLock::acquire(path)?;
+            let lock = acquire_soon(path)?;
             match lock.read_text() {
                 Ok(disk) => outcome.change = reconcile(path, buffer, &disk, cursor, crlf)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -114,7 +130,7 @@ impl DocumentLifecycle {
         })();
         match result {
             Ok(()) => {
-                self.error = None;
+                self.clear_failure();
                 outcome.saved = true;
             }
             Err(error) => {
@@ -131,7 +147,7 @@ impl DocumentLifecycle {
     pub fn save_text(&mut self, path: &Path, baseline: &str, local: &str) -> Option<TextSave> {
         match crate::save_text(path, baseline, local) {
             Ok(saved) => {
-                self.error = None;
+                self.clear_failure();
                 Some(saved)
             }
             Err(error) => {
@@ -144,6 +160,20 @@ impl DocumentLifecycle {
             }
         }
     }
+}
+
+/// The note's lock, waiting out a writer that holds it for a moment.
+fn acquire_soon(path: &Path) -> io::Result<NoteLock> {
+    const TRIES: usize = 5;
+    for _ in 1..TRIES {
+        match NoteLock::acquire(path) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+    NoteLock::acquire(path)
 }
 
 fn encode(text: &str, crlf: bool) -> String {
@@ -206,6 +236,44 @@ mod tests {
         let disk = std::fs::read_to_string(path).unwrap();
         assert!(disk.contains("local\n"));
         assert!(disk.contains("external\n"));
+    }
+
+    #[test]
+    fn leaving_is_allowed_once_a_recovery_copy_exists() {
+        let root = crate::ScratchRoot::new("document-leaving");
+        let path = root.write("Notes/Example.md", "base\n");
+        let blocked = root.write("blocked", "not a directory");
+        for (recovery, kept) in [(root.0.join("recovery"), true), (blocked, false)] {
+            let mut buffer = NoteBuffer::new("base\n");
+            buffer.edit(5..5, "local\n", 5, 0);
+            let mut lifecycle = DocumentLifecycle::new(recovery);
+            assert!(!lifecycle.recovered(), "nothing has failed");
+            let lock = NoteLock::acquire(&path).unwrap();
+            assert!(!lifecycle.save_buffer(&path, &mut buffer, 11, false).saved);
+            assert_eq!(lifecycle.recovered(), kept);
+            drop(lock);
+            assert!(lifecycle.save_buffer(&path, &mut buffer, 11, false).saved);
+            assert!(!lifecycle.recovered(), "a good save ends it");
+            std::fs::write(&path, "base\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_note_busy_for_a_moment_is_saved_without_an_error() {
+        let root = crate::ScratchRoot::new("document-busy");
+        let path = root.write("Notes/Example.md", "base\n");
+        let mut buffer = NoteBuffer::new("base\n");
+        buffer.edit(5..5, "local\n", 5, 0);
+        let mut lifecycle = DocumentLifecycle::new(root.0.join("recovery"));
+        let lock = NoteLock::acquire(&path).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(lock);
+        });
+        assert!(lifecycle.save_buffer(&path, &mut buffer, 11, false).saved);
+        holder.join().unwrap();
+        assert!(lifecycle.error().is_none());
+        assert!(crate::recovery_files(&root.0.join("recovery")).is_empty());
     }
 
     #[test]

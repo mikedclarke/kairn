@@ -1089,15 +1089,19 @@ impl Workspace {
             );
         }
 
+        // Where a note block is drawn: half an hour when it has no end, and
+        // down to the bottom of the day when it runs past midnight.
+        let block_span = |start: chrono::NaiveTime, end: Option<chrono::NaiveTime>| {
+            let s = min_of(start);
+            let minutes = end.map_or(30, |end| kairn_core::block_minutes(start, end));
+            (s, (s + minutes).min(24 * 60).max(s + 15))
+        };
         // Note blocks, then events, then reminder markers, laid out in
         // side-by-side columns wherever they overlap.
         let mut spans: Vec<(i32, i32)> = self
             .day_timeline
             .iter()
-            .map(|b| {
-                let s = min_of(b.start);
-                (s, b.end.map(&min_of).unwrap_or(s + 30).max(s + 15))
-            })
+            .map(|b| block_span(b.start, b.end))
             .collect();
         let notes_n = spans.len();
         for e in &timed_events {
@@ -1129,11 +1133,12 @@ impl Workspace {
 
         for (ix, block) in self.day_timeline.iter().enumerate() {
             let (mut s_min, mut e_min) = spans[ix];
+            let mut end = block.end;
             let live = match &self.timeline_drag {
                 Some(d) if d.line_idx == block.line_idx && d.moved => {
                     let (s, e) = self.timeline_drag_times(d);
-                    s_min = min_of(s);
-                    e_min = e.map(&min_of).unwrap_or(s_min + 30).max(s_min + 15);
+                    (s_min, e_min) = block_span(s, e);
+                    end = e;
                     true
                 }
                 _ => false,
@@ -1141,13 +1146,15 @@ impl Workspace {
 
             let y = hour_h * (s_min as f32 / 60.);
             let h = (hour_h * ((e_min - s_min) as f32 / 60.)).max(px(17.));
+            // The end as written, not where the drawing had to stop.
+            let end_min = end.map_or(e_min % (24 * 60), &min_of);
             let time_text = match block.end.is_some() || live {
                 true => format!(
                     "{:02}:{:02} - {:02}:{:02}",
                     s_min / 60,
                     s_min % 60,
-                    e_min / 60,
-                    e_min % 60
+                    end_min / 60,
+                    end_min % 60
                 ),
                 false => format!("{:02}:{:02}", s_min / 60, s_min % 60),
             };

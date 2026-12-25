@@ -55,6 +55,8 @@ fn calendar_ready(cx: &App) -> bool {
 
 /// Debounce before unsaved changes autosave, matching the old line editor.
 const AUTOSAVE_MS: u64 = 800;
+/// The longest an unsaved edit waits for a pause in the typing.
+const AUTOSAVE_LIMIT_MS: u64 = 5_000;
 const CURSOR_WIDTH: Pixels = px(2.);
 const BLINK_MS: u64 = 550;
 /// Idle time after which the caret stops blinking and sits solid, so a note
@@ -135,6 +137,8 @@ pub struct NoteEditor {
     blink_epoch: u64,
     _blink_task: Option<Task<()>>,
     _autosave: Option<Task<()>>,
+    /// Running from the first unsaved edit until a save.
+    _autosave_limit: Option<Task<()>>,
     /// Scroll the cursor into view on the next frame (set by anything that
     /// moves the cursor; consumed by prepaint).
     follow_cursor: Cell<bool>,
@@ -367,6 +371,18 @@ fn typed_over(text: &str, selection: Range<usize>, whole_line: bool) -> Range<us
     }
 }
 
+/// The byte offset in `text` of the UTF-16 offset `target`.
+fn byte_from_utf16(text: &str, target: usize) -> usize {
+    let mut units = 0usize;
+    for (i, c) in text.char_indices() {
+        if units >= target {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    text.len()
+}
+
 impl NoteEditor {
     /// `text` is the document as read from disk; `seed` is content rendered
     /// over a blank day (the daily template), kept out of the disk baseline
@@ -402,6 +418,7 @@ impl NoteEditor {
             blink_epoch: 0,
             _blink_task: None,
             _autosave: None,
+            _autosave_limit: None,
             follow_cursor: Cell::new(false),
             layout: Rc::new(RefCell::new(None)),
             layout_key: None,
@@ -518,6 +535,9 @@ impl NoteEditor {
         let outcome = self.lifecycle.save_buffer(&self.path, &mut self.buffer, self.cursor, self.crlf);
         self.apply_document_change(outcome.change, cx);
         self.notify_document_error(previous_error, cx);
+        if outcome.saved {
+            self._autosave_limit = None;
+        }
         if outcome.wrote {
             cx.emit(NoteEditorEvent::Saved(self.path.clone()));
         }
@@ -529,6 +549,23 @@ impl NoteEditor {
         self._autosave = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(AUTOSAVE_MS)).await;
             let _ = this.update(cx, |ed, cx| ed.save_now(cx));
+        }));
+        if self._autosave_limit.is_none() {
+            self.start_autosave_limit(cx);
+        }
+    }
+
+    fn start_autosave_limit(&mut self, cx: &mut Context<Self>) {
+        self._autosave_limit = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(AUTOSAVE_LIMIT_MS)).await;
+            let _ = this.update(cx, |ed, cx| {
+                if ed.ime_marked.is_some() {
+                    ed.start_autosave_limit(cx);
+                } else {
+                    ed._autosave_limit = None;
+                    ed.save_now(cx);
+                }
+            });
         }));
     }
 
@@ -1749,25 +1786,11 @@ impl NoteEditor {
     /// matched against the text as it is now. `false` when the block can no
     /// longer be found unambiguously; the note is then left alone.
     pub fn remove_sent_block(&mut self, block: &str, at: usize, cx: &mut Context<Self>) -> bool {
-        let Some(after) = notes::remove_block(self.text(), block, at) else {
+        let Some(range) = notes::sent_block_range(self.text(), block, at) else {
             return false;
         };
-        let before = self.text();
-        let prefix = before
-            .bytes()
-            .zip(after.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = before[prefix..]
-            .bytes()
-            .rev()
-            .zip(after[prefix..].bytes().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let removed = prefix..before.len() - suffix;
-        let inserted = after[prefix..after.len() - suffix].to_string();
         self.buffer.break_undo_group();
-        self.cursor = self.buffer.edit(removed, &inserted, self.cursor, now_ms());
+        self.cursor = self.buffer.remove_blocks(&[range], self.cursor, now_ms());
         self.buffer.break_undo_group();
         self.after_edit(cx);
         true
@@ -1943,14 +1966,15 @@ impl NoteEditor {
     }
 
     fn offset_from_utf16(&self, target: usize) -> usize {
-        let mut units = 0usize;
-        for (i, c) in self.text().char_indices() {
-            if units >= target {
-                return i;
-            }
-            units += c.len_utf16();
+        byte_from_utf16(self.text(), target)
+    }
+
+    /// Keep a half-typed accent as it stands. No save runs while one is open,
+    /// so the text it leaves behind needs one of its own.
+    pub(crate) fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if self.ime_marked.take().is_some() {
+            self.schedule_autosave(cx);
         }
-        self.text().len()
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -2138,8 +2162,8 @@ impl gpui::EntityInputHandler for NoteEditor {
         self.ime_marked.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.ime_marked = None;
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
     }
 
     fn replace_text_in_range(
@@ -2178,10 +2202,8 @@ impl gpui::EntityInputHandler for NoteEditor {
         } else {
             self.ime_marked = Some(start..start + new_text.len());
             self.cursor = new_selected_range_utf16
-                .map(|r| {
-                    let local = self.range_from_utf16(&r);
-                    (start + local.end).min(self.text().len())
-                })
+                // Counted from the start of the marked text, not of the note.
+                .map(|r| start + byte_from_utf16(new_text, r.end))
                 .unwrap_or(start + new_text.len());
         }
         self.after_edit(cx);
@@ -2734,6 +2756,95 @@ mod tests {
                 ed.move_cursor_to(0, false, cx);
                 select(ed, "* [x] one\n");
                 assert_eq!(ed.replaced_range(), 0..10);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn f10_option_e(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        for (before, accent) in [
+            ("Plan for today\n", "´"),
+            ("Plan\n", "¨"),
+            ("Plan\n", "`"),
+            ("£20 lunch\n", "´"),
+            ("", "´"),
+        ] {
+            let (_folder, editor, cx) =
+                crate::test_support::open_editor(before, gpui::px(600.), cx);
+            editor.update_in(cx, |ed, window, cx| {
+                ed.cursor = ed.text().len();
+                ed.replace_and_mark_text_in_range(None, accent, Some(1..1), window, cx);
+                assert!(ed.text().is_char_boundary(ed.cursor), "{before:?} {accent}");
+                assert_eq!(ed.cursor, ed.text().len(), "{before:?} {accent}");
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn an_accent_left_as_it_is_gets_saved(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let (_folder, editor, cx) =
+            crate::test_support::open_editor("caf\n", gpui::px(600.), cx);
+        editor.update_in(cx, |ed, window, cx| {
+            ed.cursor = 3;
+            ed.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        });
+        cx.executor().advance_clock(super::Duration::from_millis(super::AUTOSAVE_MS));
+        cx.run_until_parked();
+        let path = editor.read_with(cx, |ed, _| ed.path.clone());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "caf\n", "still being typed");
+        editor.update_in(cx, |ed, window, cx| ed.unmark_text(window, cx));
+        cx.executor().advance_clock(super::Duration::from_millis(super::AUTOSAVE_MS));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "caf´\n");
+    }
+
+    #[gpui::test]
+    fn typing_without_a_pause_is_still_saved(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let (_folder, editor, cx) = crate::test_support::open_editor("", gpui::px(600.), cx);
+        let path = editor.read_with(cx, |ed, _| ed.path.clone());
+        let saved = || std::fs::read_to_string(&path).unwrap();
+        for _ in 0..12 {
+            editor.update_in(cx, |ed, window, cx| ed.replace_text_in_range(None, "a", window, cx));
+            cx.executor().advance_clock(super::Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        assert!(!saved().is_empty(), "six seconds of typing, nothing on disk");
+
+        // A half-typed accent puts it off, not away.
+        editor.update_in(cx, |ed, window, cx| {
+            assert!(ed.save_now(cx));
+            ed.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        });
+        cx.executor().advance_clock(super::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert!(!saved().contains('´'));
+        for _ in 0..12 {
+            editor.update_in(cx, |ed, window, cx| ed.replace_text_in_range(None, "é", window, cx));
+            cx.executor().advance_clock(super::Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        assert!(saved().contains('é'));
+    }
+
+    #[gpui::test]
+    fn f14_emoji(cx: &mut gpui::TestAppContext) {
+        for (text, left) in [
+            ("* 📞 Call 14:00\n* 📧 Email\n", "* 📧 Email\n"),
+            ("* 📞 Call 14:00\n* plain\n", "* plain\n"),
+            ("* ✅ 14:00 Call\n* ⚠ Look\n", "* ⚠ Look\n"),
+            ("* call ’ 14:00\n* call ‘x\n", "* call ‘x\n"),
+        ] {
+            let (_dir, editor) = open(cx, text);
+            editor.update(cx, |ed, cx| {
+                let block = text.lines().next().unwrap();
+                assert!(ed.remove_sent_block(block, 0, cx));
+                assert_eq!(ed.text(), left);
+                ed.undo(cx);
+                assert_eq!(ed.text(), text, "one step brings it back");
             });
         }
     }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
-use gpui::{Context, Hsla, Task, WeakEntity, Window};
+use gpui::{Context, Entity, Hsla, Task, WeakEntity, Window};
 use kairn_core::agenda::{
     CalendarEvent, DayReminder, EventDraft, Reminder, ReminderDraft, day_events, day_reminders,
     event_draft, reminder_draft,
@@ -196,14 +196,47 @@ pub(crate) struct Agenda {
     /// Bumped on each fetch so a slow answer never overwrites a newer one.
     events_gen: u64,
     reminders_gen: u64,
+    /// The send still waiting for the store's answer; no other starts until
+    /// it has one.
+    sending: Option<u64>,
+    last_send_id: u64,
+    /// When either send chord was last pressed, sent or refused.
+    last_send_press_ms: Option<u64>,
     _changes: Option<Task<()>>,
     _activation: Option<gpui::Subscription>,
+}
+
+/// A line on its way to the store, to be taken out of its note once saved.
+struct SentLine {
+    id: u64,
+    to: Kind,
+    editor: WeakEntity<NoteEditor>,
+    /// The line's block as it was sent, and the byte offset it sat at.
+    block: String,
+    at: usize,
+}
+
+/// How long the send chords must rest before a press counts as a new one.
+const SEND_REST_MS: u64 = 700;
+
+/// Whether a press of either send chord may send. A held key repeats, and the
+/// caret sits on the next task as soon as one is sent, so a press right after
+/// the last one, sent or refused, is not a new request.
+fn accept_send(last_press_ms: Option<u64>, now_ms: u64, in_flight: bool) -> bool {
+    !in_flight && last_press_ms.is_none_or(|last| now_ms.saturating_sub(last) >= SEND_REST_MS)
 }
 
 impl Agenda {
     /// Access for `kind` as last read; `Off` until the first read.
     pub fn access(&self, kind: Kind) -> Access {
         self.access[kind.ix()].unwrap_or(Access::Off)
+    }
+
+    /// Record a press of a send chord; `false` when it must not send.
+    pub(crate) fn accept_send_press(&mut self, now_ms: u64) -> bool {
+        let accepted = accept_send(self.last_send_press_ms, now_ms, self.sending.is_some());
+        self.last_send_press_ms = Some(now_ms);
+        accepted
     }
 }
 
@@ -410,9 +443,11 @@ impl Workspace {
 
     /// Send the open task on `line_idx` of the open note to Reminders, then
     /// take its block out of the note as one undoable edit. The note is
-    /// touched only once the store has saved the reminder.
+    /// touched only once the store has saved the reminder. Ignored while
+    /// another send is waiting for its answer.
     pub(crate) fn send_to_reminders(&mut self, line_idx: usize, cx: &mut Context<Self>) {
-        if !cx.try_global::<RemindersReady>().is_some_and(|r| r.0) {
+        let ready = cx.try_global::<RemindersReady>().is_some_and(|r| r.0);
+        if !ready || self.agenda.sending.is_some() {
             return;
         }
         let Some(editor) = self.note_editor.clone() else {
@@ -422,44 +457,22 @@ impl Workspace {
         let Some(draft) = reminder_draft(editor.read(cx).doc(), line_idx, note_day) else {
             return;
         };
-        self.agenda.notice = None;
+        let send = self.start_send(Kind::Reminders, &editor, &draft.block, draft.block_range.start);
         let backend = self.agenda_backend(cx);
         let list = self.settings.default_reminder_list.clone();
-        let save = {
-            let draft = draft.clone();
-            cx.background_executor()
-                .spawn(async move { backend.create_reminder(&draft, list.as_deref()) })
-        };
-        let editor = editor.downgrade();
-        cx.spawn(async move |this, cx| {
-            let saved = save.await;
-            let _ = this.update(cx, |ws, cx| {
-                match saved {
-                    Err(e) => {
-                        ws.agenda.notice = Some(format!("Couldn't send to Reminders: {e}"));
-                    }
-                    Ok(_) => {
-                        let removed =
-                            ws.remove_sent(&editor, &draft.block, draft.block_range.start, cx);
-                        if !removed {
-                            ws.agenda.notice = Some(
-                                "Sent to Reminders; the task line had changed, so it was left in the note."
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let save = cx
+            .background_executor()
+            .spawn(async move { backend.create_reminder(&draft, list.as_deref()) });
+        self.await_send(send, save, cx);
     }
 
     /// Send the timed line on `line_idx` of the open note to Calendar as an
     /// event, then take its block out of the note as one undoable edit. The
-    /// note is touched only once the store has saved the event.
+    /// note is touched only once the store has saved the event. Ignored while
+    /// another send is waiting for its answer.
     pub(crate) fn send_to_calendar(&mut self, line_idx: usize, cx: &mut Context<Self>) {
-        if !cx.try_global::<CalendarReady>().is_some_and(|r| r.0) {
+        let ready = cx.try_global::<CalendarReady>().is_some_and(|r| r.0);
+        if !ready || self.agenda.sending.is_some() {
             return;
         }
         let Some(editor) = self.note_editor.clone() else {
@@ -469,38 +482,72 @@ impl Workspace {
         let Some(draft) = event_draft(editor.read(cx).doc(), line_idx, note_day) else {
             return;
         };
-        self.agenda.notice = None;
+        let send = self.start_send(Kind::Events, &editor, &draft.block, draft.block_range.start);
         let backend = self.agenda_backend(cx);
         let calendar = self.settings.default_event_calendar.clone();
-        let save = {
-            let draft = draft.clone();
-            cx.background_executor()
-                .spawn(async move { backend.create_event(&draft, calendar.as_deref()) })
-        };
-        let editor = editor.downgrade();
+        let save = cx
+            .background_executor()
+            .spawn(async move { backend.create_event(&draft, calendar.as_deref()) });
+        self.await_send(send, save, cx);
+    }
+
+    fn start_send(
+        &mut self,
+        to: Kind,
+        editor: &Entity<NoteEditor>,
+        block: &str,
+        at: usize,
+    ) -> SentLine {
+        self.agenda.notice = None;
+        self.agenda.last_send_id += 1;
+        let id = self.agenda.last_send_id;
+        self.agenda.sending = Some(id);
+        SentLine { id, to, editor: editor.downgrade(), block: block.to_string(), at }
+    }
+
+    fn await_send(
+        &mut self,
+        send: SentLine,
+        save: Task<Result<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let saved = save.await;
-            let _ = this.update(cx, |ws, cx| {
-                match saved {
-                    Err(e) => {
-                        ws.agenda.notice = Some(format!("Couldn't send to Calendar: {e}"));
-                    }
-                    Ok(_) => {
-                        ws.fetch_day_events(cx);
-                        let removed =
-                            ws.remove_sent(&editor, &draft.block, draft.block_range.start, cx);
-                        if !removed {
-                            ws.agenda.notice = Some(
-                                "Sent to Calendar; the line had changed, so it was left in the note."
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |ws, cx| ws.finish_send(&send, saved, cx));
         })
         .detach();
+    }
+
+    /// The store's answer to `send`. Only the first counts: another would take
+    /// out whichever line looks the same by then.
+    fn finish_send(
+        &mut self,
+        send: &SentLine,
+        saved: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agenda.sending != Some(send.id) {
+            return;
+        }
+        self.agenda.sending = None;
+        let (name, line) = match send.to {
+            Kind::Reminders => ("Reminders", "task line"),
+            Kind::Events => ("Calendar", "line"),
+        };
+        match saved {
+            Err(e) => self.agenda.notice = Some(format!("Couldn't send to {name}: {e}")),
+            Ok(_) => {
+                if send.to == Kind::Events {
+                    self.fetch_day_events(cx);
+                }
+                if !self.remove_sent(&send.editor, &send.block, send.at, cx) {
+                    self.agenda.notice = Some(format!(
+                        "Sent to {name}; the {line} had changed, so it was left in the note."
+                    ));
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Take a sent block out of `editor` when it is still the open note's
@@ -1049,6 +1096,166 @@ mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{open_workspace, settings};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A store that grants everything, keeps nothing, and counts what it is
+    /// asked to create.
+    #[derive(Default)]
+    struct CountingStore {
+        created: AtomicUsize,
+    }
+
+    impl Backend for CountingStore {
+        fn access(&self, _: Kind) -> Access {
+            Access::On
+        }
+        fn request_access(&self, _: Kind) -> Access {
+            Access::On
+        }
+        fn collections(&self, _: Kind) -> Vec<Collection> {
+            Vec::new()
+        }
+        fn default_list(&self) -> Option<String> {
+            None
+        }
+        fn default_calendar(&self) -> Option<String> {
+            None
+        }
+        fn events(&self, _: NaiveDate, _: &[String]) -> Vec<CalendarEvent> {
+            Vec::new()
+        }
+        fn reminders(&self, _: &[String]) -> Vec<Reminder> {
+            Vec::new()
+        }
+        fn set_completed(&self, _: &str, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn create_reminder(&self, _: &ReminderDraft, _: Option<&str>) -> Result<String, String> {
+            let n = self.created.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("reminder-{n}"))
+        }
+        fn create_event(&self, _: &EventDraft, _: Option<&str>) -> Result<String, String> {
+            let n = self.created.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("event-{n}"))
+        }
+        fn take_changes(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<()>> {
+            None
+        }
+    }
+
+    /// Today's note holding `text`, with a counting store behind it.
+    fn open_sending<'a>(
+        text: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Arc<CountingStore>,
+        gpui::Entity<Workspace>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let notes = tempfile::tempdir().unwrap();
+        kairn_core::ensure_layout(notes.path());
+        let today = Local::now().date_naive();
+        std::fs::write(kairn_core::daily_path(notes.path(), today), text).unwrap();
+        let (ws, cx) = open_workspace(settings(&notes), cx);
+        let store = Arc::new(CountingStore::default());
+        ws.update(cx, |ws, cx| {
+            // In place before the switches go on, which would open the real one.
+            ws.agenda.backend = Some(store.clone());
+            ws.settings.show_reminders = true;
+            ws.settings.show_calendar_events = true;
+            ws.refresh_agenda(cx);
+        });
+        cx.run_until_parked();
+        (notes, store, ws, cx)
+    }
+
+    fn note(ws: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> String {
+        ws.read_with(cx, |ws, cx| ws.note_editor.as_ref().unwrap().read(cx).doc().to_string())
+    }
+
+    #[gpui::test]
+    fn two_presses_create_one_reminder(cx: &mut gpui::TestAppContext) {
+        let (_notes, store, ws, cx) = open_sending("* call Sam\n* other\n* call Sam\n", cx);
+        ws.update(cx, |ws, cx| {
+            ws.send_to_reminders(0, cx);
+            ws.send_to_reminders(0, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.created.load(Ordering::SeqCst), 1);
+        assert_eq!(note(&ws, cx), "* other\n* call Sam\n");
+        // Answered, the next one goes.
+        ws.update(cx, |ws, cx| ws.send_to_reminders(1, cx));
+        cx.run_until_parked();
+        assert_eq!(store.created.load(Ordering::SeqCst), 2);
+        assert_eq!(note(&ws, cx), "* other\n");
+    }
+
+    #[gpui::test]
+    fn a_calendar_send_waits_for_a_reminder_send(cx: &mut gpui::TestAppContext) {
+        let (_notes, store, ws, cx) = open_sending("* 14:00 call Sam\n* other\n", cx);
+        ws.update(cx, |ws, cx| {
+            ws.send_to_reminders(0, cx);
+            ws.send_to_calendar(0, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.created.load(Ordering::SeqCst), 1);
+        assert_eq!(note(&ws, cx), "* other\n");
+    }
+
+    #[gpui::test]
+    fn double_send_with_a_twin_line(cx: &mut gpui::TestAppContext) {
+        let (_notes, _store, ws, cx) = open_sending("* call Sam\n* other\n* call Sam\n", cx);
+        ws.update(cx, |ws, cx| {
+            let editor = ws.note_editor.clone().unwrap();
+            let sent = ws.start_send(Kind::Reminders, &editor, "* call Sam", 0);
+            ws.finish_send(&sent, Ok("reminder".into()), cx);
+            assert_eq!(editor.read(cx).doc(), "* other\n* call Sam\n");
+            ws.finish_send(&sent, Ok("reminder".into()), cx);
+            assert_eq!(editor.read(cx).doc(), "* other\n* call Sam\n");
+        });
+    }
+
+    #[test]
+    fn accept_send_takes_one_press_of_a_held_key() {
+        // The first press, at 0, is answered at 200.
+        let (mut last, mut accepted) = (None, Vec::new());
+        for now in [0, 500, 590, 680, 2_000] {
+            let in_flight = !accepted.is_empty() && now < 200;
+            if accept_send(last, now, in_flight) {
+                accepted.push(now);
+            }
+            last = Some(now);
+        }
+        assert_eq!(accepted, [0, 2_000]);
+        assert!(!accept_send(None, 0, true), "one is still on its way");
+        assert!(accept_send(Some(0), 700, false));
+        assert!(!accept_send(Some(5_000), 1_000, false), "the clock was put back");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_held_chord_sends_one_task(cx: &mut gpui::TestAppContext) {
+        use gpui::Focusable as _;
+        let (_notes, store, ws, cx) = open_sending("* buy milk\n* ring Sam\n* post parcel\n", cx);
+        ws.update_in(cx, |ws, window, cx| {
+            window.focus(&ws.note_editor.as_ref().unwrap().read(cx).focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-shift-r");
+        assert_eq!(note(&ws, cx), "* ring Sam\n* post parcel\n");
+        for repeat in ["cmd-shift-r", "cmd-shift-r", "cmd-shift-e"] {
+            // However slow this machine is, the repeat follows the press at once.
+            ws.update(cx, |ws, _| {
+                let last = ws.agenda.last_send_press_ms.as_mut().expect("the press was recorded");
+                *last += 60_000;
+            });
+            cx.simulate_keystrokes(repeat);
+        }
+        assert_eq!(store.created.load(Ordering::SeqCst), 1);
+        assert_eq!(note(&ws, cx), "* ring Sam\n* post parcel\n");
+    }
 
     #[test]
     fn date_components_map_to_a_due_date_and_optional_time() {

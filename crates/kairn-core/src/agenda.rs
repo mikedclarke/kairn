@@ -282,6 +282,20 @@ pub fn remove_task_block(text: &str, draft: &ReminderDraft) -> Option<String> {
 /// [`remove_task_block`] for any sent block: `block` as it sat at byte
 /// offset `at` when its draft was made.
 pub fn remove_block(text: &str, block: &str, at: usize) -> Option<String> {
+    let Range { start, end } = sent_block_range(text, block, at)?;
+    let (cut_start, cut_end) = if text[end..].starts_with('\n') {
+        (start, end + 1)
+    } else if start > 0 {
+        (start - 1, end)
+    } else {
+        (start, end)
+    };
+    Some(format!("{}{}", &text[..cut_start], &text[cut_end..]))
+}
+
+/// Where a sent block stands in `text` now, the line break that ends it left
+/// out, found the way [`remove_task_block`] describes.
+pub fn sent_block_range(text: &str, block: &str, at: usize) -> Option<Range<usize>> {
     let in_place = text.get(at..at + block.len()) == Some(block)
         && starts_line(text, at)
         && ends_line(text, at + block.len());
@@ -298,15 +312,7 @@ pub fn remove_block(text: &str, block: &str, at: usize) -> Option<String> {
         }
         first
     };
-    let end = start + block.len();
-    let (cut_start, cut_end) = if text[end..].starts_with('\n') {
-        (start, end + 1)
-    } else if start > 0 {
-        (start - 1, end)
-    } else {
-        (start, end)
-    };
-    Some(format!("{}{}", &text[..cut_start], &text[cut_end..]))
+    Some(start..start + block.len())
 }
 
 fn line_offset(text: &str, line_idx: usize) -> Option<usize> {
@@ -592,5 +598,15 @@ mod tests {
         );
         // A longer line that merely starts with the block is not a match.
         assert_eq!(remove_task_block("* send me later\n", &draft), None);
+    }
+
+    #[test]
+    fn a_sent_block_is_found_where_it_stands_now() {
+        assert_eq!(sent_block_range("* a\n* b\n", "* b", 4), Some(4..7));
+        assert_eq!(sent_block_range("* new\n* a\n* b\n", "* b", 4), Some(10..13));
+        assert_eq!(sent_block_range("* b\n* zz\n* b\n", "* b", 5), None);
+        assert_eq!(sent_block_range("* a\n", "* b", 0), None);
+        // A place that is no longer a character boundary is only a hint gone stale.
+        assert_eq!(sent_block_range("£\n* b\n", "* b", 1), Some(3..6));
     }
 }

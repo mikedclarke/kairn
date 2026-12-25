@@ -3591,6 +3591,7 @@ dependencies = [
  "gpui-terminal",
  "image",
  "kairn-core",
+ "libc",
  "notify 8.2.0",
  "objc2",
  "objc2-core-foundation",

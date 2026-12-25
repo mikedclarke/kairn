@@ -85,6 +85,10 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 gpui = { version = "0.2.2", features = ["test-support"] }
 tempfile = "3"
 
+# Opening a terminal without blocking on it, in the PTY tests.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 # cargo-packager: bundles the app for distribution (.app/.dmg on macOS,
 # .deb/.AppImage on Linux). macOS signing + notarization live in
 # scripts/package-macos.sh, not here, so cargo-packager builds an unsigned

@@ -21,6 +21,16 @@ pub enum WikiTarget {
     Invalid,
 }
 
+/// Whether a link's address may be handed to the system unasked: web and mail
+/// addresses only. Links are untrusted input from synced files, and any other
+/// scheme can start an application or open a file.
+pub fn opens_without_asking(url: &str) -> bool {
+    !url.chars().any(char::is_control)
+        && ["http://", "https://", "mailto:"].iter().any(|scheme| {
+            url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+}
+
 /// The note title inside a wiki-link span: brackets stripped, any
 /// `#heading` or `|alias` suffix dropped.
 pub fn wiki_link_title(span_text: &str) -> &str {
@@ -201,6 +211,25 @@ mod tests {
     use super::*;
     use crate::ScratchRoot;
     use crate::vault::search_notes;
+
+    #[test]
+    fn only_web_and_mail_addresses_open_without_asking() {
+        for url in ["https://a.b", "http://a.b", "HTTPS://A.B/x", "mailto:x@y.z", "MailTo:x@y.z"] {
+            assert!(opens_without_asking(url), "{url}");
+        }
+        for url in [
+            "file:///Applications/Calculator.app",
+            "smb://host/x",
+            "https:a.b",
+            "/Applications/Calculator.app",
+            " https://a.b",
+            "https://a.b/\u{7}x",
+            "é",
+            "",
+        ] {
+            assert!(!opens_without_asking(url), "{url}");
+        }
+    }
 
     #[test]
     fn wiki_link_titles() {

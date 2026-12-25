@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, Context, FocusHandle, Focusable as _, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{Root, WindowExt as _};
 use kairn_core as notes;
@@ -115,6 +115,23 @@ pub(crate) struct HoldItem {
     pub raw: String,
     pub display: String,
     pub level: u8,
+}
+
+/// Where the user was going when a failed save stopped them.
+pub(crate) enum Leaving {
+    Quit,
+    CloseWindow,
+    CloseSettings,
+    /// To another view, on this day.
+    Go(PaneView, NaiveDate),
+}
+
+/// A way out the save-error box can still offer. It stands for exactly the
+/// text its recovery copy holds, so any edit withdraws it.
+pub(crate) struct Waiting {
+    leaving: Leaving,
+    text: String,
+    _edits: Subscription,
 }
 
 /// Sentinel item key for the menu's "Top of note" row.
@@ -264,6 +281,12 @@ pub struct Workspace {
     /// The OS calendar and reminders store as the day view and timeline
     /// show it (macOS; empty elsewhere).
     pub(crate) agenda: crate::agenda_source::Agenda,
+    /// What had the keyboard when the open overlay took it.
+    pub(crate) focus_before_overlay: Option<FocusHandle>,
+    /// What a failed save stopped, until an edit or a good save.
+    pub(crate) waiting: Option<Waiting>,
+    _focus_lost: Subscription,
+    _app_quit: Subscription,
 }
 
 impl Workspace {
@@ -327,7 +350,7 @@ impl Workspace {
         let flush = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             if !flush
-                .update(cx, |ws, cx| ws.flush_note_editor(cx))
+                .update(cx, |ws, cx| ws.flush_before(Leaving::CloseWindow, cx))
                 .unwrap_or(true)
             {
                 return false;
@@ -337,19 +360,8 @@ impl Workspace {
                 // (and its live terminal sessions) survives, and a Dock
                 // click brings it back. Destroying it leaves a windowless
                 // process the Dock can't reopen. Quit remains the way to
-                // exit. The minimize must run after this handler returns:
-                // AppKit's close-button sequence reverses a miniaturize
-                // issued from inside windowShouldClose.
-                let handle = window.window_handle();
-                cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    handle
-                        .update(cx, |_, window, _| window.minimize_window())
-                        .ok();
-                })
-                .detach();
+                // exit.
+                minimize_soon(window, cx);
                 false
             } else {
                 // Linux: a closed window with no Dock to reopen from would
@@ -358,6 +370,19 @@ impl Workspace {
                 true
             }
         });
+
+        // A quit from the Dock, a logout and a restart ask nobody and only
+        // tell. Nothing saves while an accent is half typed, so it ends first.
+        let app_quit = cx.on_app_quit(|ws, cx| {
+            if let Some(editor) = &ws.note_editor {
+                editor.update(cx, |ed, cx| ed.end_composition(cx));
+            }
+            ws.flush_note_editor(cx);
+            async {}
+        });
+        // Shortcuts reach the workspace only from something focused inside it.
+        let focus_lost =
+            cx.on_focus_lost(window, |ws, window, _| window.focus(&ws.focus_handle));
 
         let mut this = Self {
             settings,
@@ -419,12 +444,17 @@ impl Workspace {
             _library_watchers: library_watchers,
             _library_watch_task: library_watch_task,
             agenda: Default::default(),
+            focus_before_overlay: None,
+            waiting: None,
+            _focus_lost: focus_lost,
+            _app_quit: app_quit,
         };
         this.reload_notes(cx);
         this.init_agenda(window, cx);
         // No session on launch: the terminal pane opens on the start page
-        // and the first session is whatever the user picks there.
-        let _ = window;
+        // and the first session is whatever the user picks there. Nothing has
+        // had the keyboard yet, so there is no loss of it to listen for.
+        window.focus(&this.focus_handle);
         this
     }
 
@@ -446,10 +476,14 @@ impl Workspace {
             Ok(session) => {
                 self.sessions.push(session);
                 self.activate_session(self.sessions.len() - 1, window, cx);
+                self.overlay = None;
+                self.focus_before_overlay = None;
             }
-            Err(e) => eprintln!("kairn: failed to start session: {e}"),
+            Err(e) => {
+                eprintln!("kairn: failed to start session: {e}");
+                self.close_overlays(window, cx);
+            }
         }
-        self.overlay = None;
         cx.notify();
     }
 
@@ -469,6 +503,36 @@ impl Workspace {
     pub fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.sessions.get(self.active_session) {
             session.view.read(cx).focus_handle().clone().focus(window);
+        }
+    }
+
+    /// Put the keyboard in the document on screen: the note editor, or the
+    /// Library file's text box. With neither drawn it goes to the settings
+    /// page when that is open, else to the workspace itself.
+    pub(crate) fn focus_document(&self, window: &mut Window, cx: &App) {
+        let handle = if let Some(settings) = &self.settings_view {
+            Some(settings.read(cx).focus_handle())
+        } else if self.layout == LayoutMode::TerminalFull {
+            None
+        } else if let Some(editor) = &self.note_editor {
+            Some(editor.read(cx).focus_handle(cx))
+        } else {
+            self.library_text.as_ref().map(|ed| ed.input.read(cx).focus_handle(cx))
+        };
+        window.focus(handle.as_ref().unwrap_or(&self.focus_handle));
+    }
+
+    /// The layout changed, so whatever had the keyboard may be gone: give it
+    /// to a terminal on screen when `terminal` asks for one, else to the
+    /// document. An overlay or the settings page covers the panes and keeps it.
+    fn focus_after_layout(&self, terminal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || self.settings_view.is_some() {
+            return;
+        }
+        if terminal && self.layout.shows_terminal() && !self.sessions.is_empty() {
+            self.focus_active_terminal(window, cx);
+        } else {
+            self.focus_document(window, cx);
         }
     }
 
@@ -531,11 +595,16 @@ impl Workspace {
         } else {
             LayoutMode::TerminalFull
         };
-        self.focus_active_terminal(window, cx);
+        self.focus_after_layout(true, window, cx);
         cx.notify();
     }
 
-    fn on_toggle_writing(&mut self, _: &ToggleWriting, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_toggle_writing(
+        &mut self,
+        _: &ToggleWriting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Writing toggles back to the normal working layout, which is
         // full-width notes when sessions are off (there is no split to
         // return to) and the split otherwise.
@@ -549,12 +618,13 @@ impl Workspace {
         } else {
             LayoutMode::Writing
         };
+        self.focus_after_layout(false, window, cx);
         cx.notify();
     }
 
     /// The titlebar segment: set one of the three layouts directly. Split and
-    /// TerminalFull hand focus to the terminal; NotesFull leaves it with the
-    /// note editor. Also the escape from Writing back into a normal layout.
+    /// TerminalFull hand focus to an open terminal; the others, to the
+    /// document. Also the escape from Writing back into a normal layout.
     pub(crate) fn set_layout(&mut self, mode: LayoutMode, window: &mut Window, cx: &mut Context<Self>) {
         // Notes-only has no terminal layouts to switch to.
         if !self.settings.sessions_enabled && mode.shows_terminal() {
@@ -564,9 +634,7 @@ impl Workspace {
             return;
         }
         self.layout = mode;
-        if mode.shows_terminal() {
-            self.focus_active_terminal(window, cx);
-        }
+        self.focus_after_layout(true, window, cx);
         cx.notify();
     }
 
@@ -718,6 +786,7 @@ impl Workspace {
             return;
         }
         self.overlay = None;
+        self.focus_before_overlay = None;
         let editor = crate::settings_dialog::open(self, window, cx);
         window.focus(&editor.read(cx).focus_handle());
         self.settings_view = Some(editor);
@@ -728,9 +797,12 @@ impl Workspace {
     /// collected in the editor's context and applied here, so neither
     /// entity re-enters the other.
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.flush_note_editor(cx) {
-            return;
+        if self.flush_before(Leaving::CloseSettings, cx) {
+            self.finish_closing_settings(window, cx);
         }
+    }
+
+    fn finish_closing_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.settings_view.take() {
             let patch = editor.update(cx, |editor, cx| editor.collect_patch(cx));
             self.apply_settings(patch, window, cx);
@@ -752,15 +824,143 @@ impl Workspace {
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        if self.flush_note_editor(cx) {
+        if self.flush_before(Leaving::Quit, cx) {
             cx.quit();
+        }
+    }
+
+    // ----- leaving a document that cannot be saved -----
+
+    /// Flush on the way out; a refusal is remembered.
+    fn flush_before(&mut self, leaving: Leaving, cx: &mut Context<Self>) -> bool {
+        let saved = self.flush_note_editor(cx);
+        if !saved {
+            self.stopped_leaving(leaving, cx);
+        }
+        saved
+    }
+
+    /// The save behind the save-error box: the open note's, else the Library
+    /// text file's.
+    pub(crate) fn failing_save<'a>(&'a self, cx: &'a App) -> Option<&'a notes::DocumentLifecycle> {
+        self.note_editor
+            .as_ref()
+            .map(|ed| &ed.read(cx).lifecycle)
+            .filter(|lifecycle| lifecycle.error().is_some())
+            .or_else(|| {
+                self.library_text
+                    .as_ref()
+                    .map(|ed| &ed.lifecycle)
+                    .filter(|lifecycle| lifecycle.error().is_some())
+            })
+    }
+
+    /// Whether the save-error box offers to leave anyway: something is waiting,
+    /// and the text it would leave behind is in a recovery copy.
+    pub(crate) fn can_leave_anyway(&self, cx: &App) -> bool {
+        self.waiting.is_some() && self.failing_save(cx).is_some_and(|save| save.recovered())
+    }
+
+    /// A flush refused, so the user is still here: remember where they were
+    /// going, for the save-error box to offer.
+    pub(crate) fn stopped_leaving(&mut self, leaving: Leaving, cx: &mut Context<Self>) {
+        if let Leaving::Go(view, day) = &leaving
+            && *view == self.view
+            && *day == self.selected_day
+        {
+            return;
+        }
+        let failing_note = self
+            .note_editor
+            .clone()
+            .filter(|ed| ed.read(cx).lifecycle.error().is_some());
+        let (text, edits) = if let Some(editor) = failing_note {
+            let text = editor.read(cx).doc().to_string();
+            let edits = cx.observe(&editor, |ws, editor, cx| {
+                let editor = editor.read(cx);
+                if editor.lifecycle.error().is_none()
+                    || ws.waiting.as_ref().is_some_and(|w| w.text != editor.doc())
+                {
+                    ws.waiting = None;
+                    cx.notify();
+                }
+            });
+            (text, edits)
+        } else if let Some(ed) =
+            self.library_text.as_ref().filter(|ed| ed.lifecycle.error().is_some())
+        {
+            let input = ed.input.clone();
+            let text = input.read(cx).value().to_string();
+            let edits = cx.observe(&input, |ws, input, cx| {
+                let value = input.read(cx).value();
+                if ws.waiting.as_ref().is_some_and(|w| w.text != value.as_ref()) {
+                    ws.waiting = None;
+                    cx.notify();
+                }
+            });
+            (text, edits)
+        } else {
+            // Refused without a failed save, as while an accent is half typed.
+            return;
+        };
+        self.waiting = Some(Waiting { leaving, text, _edits: edits });
+        // The box is drawn over the note, which a full-screen terminal hides.
+        if self.layout == LayoutMode::TerminalFull {
+            self.layout = LayoutMode::Split;
+        }
+        cx.notify();
+    }
+
+    /// Do what a failed save stopped, without saving again: the recovery copy
+    /// keeps the text. Leaving the document drops its unsaved edits here;
+    /// closing the settings page or minimizing leaves it open with them.
+    pub(crate) fn leave_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_leave_anyway(cx) {
+            return;
+        }
+        let Some(waiting) = self.waiting.take() else { return };
+        match waiting.leaving {
+            Leaving::CloseSettings => self.finish_closing_settings(window, cx),
+            Leaving::CloseWindow if cfg!(target_os = "macos") => minimize_soon(window, cx),
+            Leaving::Quit | Leaving::CloseWindow => {
+                self.drop_open_document();
+                cx.quit();
+            }
+            Leaving::Go(view, day) => {
+                self.drop_open_document();
+                match view {
+                    PaneView::Day => self.select_day(day, cx),
+                    PaneView::Week => self.select_week(day, cx),
+                    PaneView::Month => self.select_month(day, cx),
+                    PaneView::Note(path) => self.open_note(path, cx),
+                    PaneView::Library(path) => self.open_library_file(path, window, cx),
+                    PaneView::Tasks(query) => self.open_task_view(query, cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Let go of the open document as it stands: every flush after this finds
+    /// nothing to save.
+    fn drop_open_document(&mut self) {
+        self.note_editor = None;
+        self._note_editor_sub = None;
+        self.library_text = None;
+    }
+
+    /// A press of either send chord, before the editor sees it: a held key's
+    /// repeats stop here.
+    fn on_send_press(&mut self, cx: &mut Context<Self>) {
+        if !self.agenda.accept_send_press(crate::note_editor::now_ms()) {
+            cx.stop_propagation();
         }
     }
 
     /// Whether the active terminal has the keyboard: the undo chords are then
     /// taken and dropped, never applied to a note the user is not typing in
     /// nor passed on to the running program.
-    fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+    pub(crate) fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.sessions
             .get(self.active_session)
             .is_some_and(|session| session.view.read(cx).focus_handle().is_focused(window))
@@ -839,6 +1039,17 @@ impl Workspace {
     }
 }
 
+/// Minimize the window once the caller has returned: AppKit's close-button
+/// sequence reverses a miniaturize issued from inside windowShouldClose.
+fn minimize_soon(window: &Window, cx: &mut App) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        handle.update(cx, |_, window, _| window.minimize_window()).ok();
+    })
+    .detach();
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.kairn().clone();
@@ -863,7 +1074,19 @@ impl Render for Workspace {
             self.sidebar_bounds.borrow_mut().take();
             self.calendar_drop_bounds.borrow_mut().clear();
             self.daily_drop_bounds.borrow_mut().clear();
-            body = body.child(editor.clone());
+            let editor = editor.clone();
+            // The note's save-error box, which this page would hide.
+            body = match self.render_save_error(&t, cx) {
+                Some(error) => body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(div().flex_none().px(px(12.)).pt(px(12.)).child(error))
+                        .child(div().flex_1().min_h(px(0.)).child(editor)),
+                ),
+                None => body.child(editor),
+            };
         } else {
             // Writing is the focused layout: the note at a comfortable
             // measure, no sidebar.
@@ -916,6 +1139,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_new_local_session))
             .on_action(cx.listener(Self::on_quit))
+            .capture_action(cx.listener(|this, _: &SendToReminders, _, cx| this.on_send_press(cx)))
+            .capture_action(cx.listener(|this, _: &SendToCalendar, _, cx| this.on_send_press(cx)))
             .on_action(cx.listener(|this, _: &Session1, w, cx| this.on_activate_nth(0, w, cx)))
             .on_action(cx.listener(|this, _: &Session2, w, cx| this.on_activate_nth(1, w, cx)))
             .on_action(cx.listener(|this, _: &Session3, w, cx| this.on_activate_nth(2, w, cx)))
@@ -1136,5 +1361,420 @@ impl Workspace {
                     )
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{open_workspace, settings};
+    use gpui::{Entity, EntityInputHandler as _, TestAppContext, VisualTestContext};
+
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<Workspace>, &mut VisualTestContext) {
+        let notes = tempfile::tempdir().unwrap();
+        let (ws, cx) = open_workspace(settings(&notes), cx);
+        (notes, ws, cx)
+    }
+
+    /// The primary letter chord as this platform binds it.
+    fn letter(key: &str) -> String {
+        if cfg!(target_os = "macos") { format!("cmd-{key}") } else { format!("super-{key}") }
+    }
+
+    fn layout_chord(digit: u8) -> String {
+        if cfg!(target_os = "macos") {
+            format!("cmd-alt-{digit}")
+        } else {
+            format!("ctrl-alt-{digit}")
+        }
+    }
+
+    fn focus_note(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        ws.update_in(cx, |ws, window, cx| {
+            window.focus(&ws.note_editor.as_ref().unwrap().read(cx).focus_handle(cx));
+        });
+        cx.run_until_parked();
+    }
+
+    fn note_focused(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.update_in(cx, |ws, window, cx| {
+            ws.note_editor
+                .as_ref()
+                .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+        })
+    }
+
+    fn terminal_focused(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.update_in(cx, |ws, window, cx| ws.terminal_has_focus(window, cx))
+    }
+
+    /// Type into the open note without a key press, the way an input method does.
+    fn type_text(ws: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
+        let editor = ws.read_with(cx, |ws, _| ws.note_editor.clone().unwrap());
+        editor.update_in(cx, |ed, window, cx| ed.replace_text_in_range(None, text, window, cx));
+        cx.run_until_parked();
+    }
+
+    fn day_file(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> PathBuf {
+        ws.read_with(cx, |ws, _| notes::daily_path(&ws.notes_root, ws.selected_day))
+    }
+
+    fn on_disk(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// The system's own quit: no key press, no action, no window to ask.
+    fn shut_down(cx: &mut VisualTestContext) {
+        cx.app.borrow_mut().shutdown();
+    }
+
+    #[gpui::test]
+    fn closing_an_overlay_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        focus_note(&ws, cx);
+        ws.update_in(cx, |ws, window, cx| ws.on_toggle_switcher(&ToggleSwitcher, window, cx));
+        cx.run_until_parked();
+        assert!(!note_focused(&ws, cx), "the switcher takes the keyboard");
+        ws.update_in(cx, |ws, window, cx| ws.close_overlays(window, cx));
+        cx.run_until_parked();
+        assert!(note_focused(&ws, cx), "after the switcher");
+
+        ws.update_in(cx, |ws, window, cx| ws.on_capture(&Capture, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        assert!(note_focused(&ws, cx), "after quick capture");
+
+        // One overlay replacing another still leads back to the note.
+        ws.update_in(cx, |ws, window, cx| ws.on_capture(&Capture, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&letter("j"));
+        cx.simulate_keystrokes("escape");
+        assert!(note_focused(&ws, cx), "after two overlays");
+        cx.simulate_input("x");
+        let typed = ws.read_with(cx, |ws, cx| {
+            ws.note_editor.as_ref().unwrap().read(cx).doc().contains('x')
+        });
+        assert!(typed, "the next letter goes into the note");
+    }
+
+    #[gpui::test]
+    fn a_date_jump_puts_the_keyboard_in_that_day(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        focus_note(&ws, cx);
+        ws.update_in(cx, |ws, window, cx| ws.on_toggle_switcher(&ToggleSwitcher, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("2027-03-05");
+        cx.simulate_keystrokes("enter");
+        let day = ws.read_with(cx, |ws, _| ws.selected_day);
+        assert_eq!(day, NaiveDate::from_ymd_opt(2027, 3, 5).unwrap());
+        assert!(note_focused(&ws, cx));
+    }
+
+    #[gpui::test]
+    fn a_library_file_from_the_switcher_takes_the_keyboard(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        std::fs::write(library.path().join("zebra.rs"), "fn main() {}\n").unwrap();
+        let mut settings = settings(&folder);
+        settings.library_roots = vec![library.path().to_string_lossy().into_owned()];
+        let (ws, cx) = open_workspace(settings, cx);
+        ws.update_in(cx, |ws, window, cx| ws.on_toggle_switcher(&ToggleSwitcher, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("zebra");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        ws.update_in(cx, |ws, window, cx| {
+            assert!(matches!(ws.view, PaneView::Library(_)), "{:?}", ws.view);
+            let input = &ws.library_text.as_ref().unwrap().input;
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn the_terminal_gets_the_keyboard_back_only_if_it_had_it(cx: &mut TestAppContext) {
+        let notes = tempfile::tempdir().unwrap();
+        let mut settings = settings(&notes);
+        settings.sessions_enabled = true;
+        let (ws, cx) = open_workspace(settings, cx);
+        ws.update_in(cx, |ws, window, cx| {
+            ws.sessions.push(Session::idle(1, window, cx));
+            ws.activate_session(0, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(terminal_focused(&ws, cx));
+        cx.simulate_keystrokes(&letter("j"));
+        cx.simulate_keystrokes("escape");
+        assert!(terminal_focused(&ws, cx), "it had the keyboard");
+
+        focus_note(&ws, cx);
+        cx.simulate_keystrokes(&letter("j"));
+        cx.simulate_keystrokes("escape");
+        assert!(note_focused(&ws, cx), "it did not");
+
+        // Picking the session from the switcher leaves the keyboard there.
+        cx.simulate_keystrokes(&letter("j"));
+        cx.simulate_input("idle");
+        cx.simulate_keystrokes("enter");
+        assert!(terminal_focused(&ws, cx), "a picked session");
+        assert!(ws.read_with(cx, |ws, _| ws.overlay.is_none()));
+
+        // A day opened from the terminal is where the typing goes.
+        cx.simulate_keystrokes(&letter("j"));
+        cx.simulate_input("2027-03-05");
+        cx.simulate_keystrokes("enter");
+        assert!(note_focused(&ws, cx), "a day opened");
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_in_a_new_window(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        cx.simulate_keystrokes(&letter("j"));
+        ws.read_with(cx, |ws, _| {
+            assert!(matches!(ws.overlay, Some(Overlay::Switcher { .. })));
+        });
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_after_a_layout_change(cx: &mut TestAppContext) {
+        let notes = tempfile::tempdir().unwrap();
+        let mut settings = settings(&notes);
+        settings.sessions_enabled = true;
+        let (ws, cx) = open_workspace(settings, cx);
+        ws.update_in(cx, |ws, window, cx| ws.set_layout(LayoutMode::NotesFull, window, cx));
+        focus_note(&ws, cx);
+        ws.update_in(cx, |ws, window, cx| ws.set_layout(LayoutMode::TerminalFull, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&layout_chord(2));
+        assert_eq!(ws.read_with(cx, |ws, _| ws.layout), LayoutMode::NotesFull);
+        assert!(note_focused(&ws, cx), "the note is back on screen");
+        cx.simulate_keystrokes(&layout_chord(1));
+        assert_eq!(ws.read_with(cx, |ws, _| ws.layout), LayoutMode::Writing);
+        assert!(note_focused(&ws, cx));
+    }
+
+    #[gpui::test]
+    fn the_back_row_leaves_settings_the_way_escape_does(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        type_text(&ws, "unsaved words", cx);
+        let path = day_file(&ws, cx);
+        assert!(!on_disk(&path).contains("unsaved words"));
+        ws.update_in(cx, |ws, window, cx| ws.open_settings(window, cx));
+        cx.run_until_parked();
+        let back = cx.debug_bounds("settings-back").expect("the Back row is drawn");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        ws.update_in(cx, |ws, window, _| {
+            assert!(ws.settings_view.is_none());
+            assert!(ws.focus_handle.is_focused(window));
+        });
+        assert!(on_disk(&path).contains("unsaved words"));
+    }
+
+    #[gpui::test]
+    fn quitting_saves_the_open_note(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        type_text(&ws, "last words", cx);
+        let path = day_file(&ws, cx);
+        assert!(!on_disk(&path).contains("last words"));
+        shut_down(cx);
+        assert!(on_disk(&path).contains("last words"));
+    }
+
+    #[gpui::test]
+    fn quitting_saves_a_half_typed_accent(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let path = day_file(&ws, cx);
+        let editor = ws.read_with(cx, |ws, _| ws.note_editor.clone().unwrap());
+        editor.update_in(cx, |ed, window, cx| {
+            ed.replace_text_in_range(None, "caf", window, cx);
+            ed.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        });
+        shut_down(cx);
+        assert!(on_disk(&path).contains("caf´"));
+    }
+
+    #[gpui::test]
+    fn a_link_that_is_not_a_web_address_asks_first(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let editor = ws.read_with(cx, |ws, _| ws.note_editor.clone().unwrap());
+        let follow = |url: &str, cx: &mut VisualTestContext| {
+            editor.update(cx, |ed, cx| ed.open_link(notes::LinkTarget::Url(url.into()), cx));
+            cx.run_until_parked();
+        };
+        follow("https://a.b", cx);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.b"));
+        assert!(!cx.has_pending_prompt());
+
+        let app = "file:///Applications/Calculator.app";
+        follow(app, cx);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.b"), "not opened yet");
+        let (title, detail) = cx.pending_prompt().expect("a question");
+        assert_eq!(title, "Open this link?");
+        assert!(detail.contains(app), "{detail}");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.b"));
+
+        follow(app, cx);
+        cx.simulate_prompt_answer("Open link");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(app));
+    }
+
+    /// The recovery copies holding exactly `text`.
+    fn recovery_copies(text: &str) -> usize {
+        notes::recovery_files(&notes::recovery_directory())
+            .iter()
+            .filter(|copy| on_disk(copy) == text)
+            .count()
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn offered(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        ws.read_with(cx, |ws, cx| ws.can_leave_anyway(cx))
+    }
+
+    #[gpui::test]
+    fn leave_anyway_goes_where_a_failed_save_stopped_you(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let path = day_file(&ws, cx);
+        let today = ws.read_with(cx, |ws, _| ws.selected_day);
+        let next = today + chrono::Days::new(1);
+        let _busy = notes::NoteLock::acquire(&path).unwrap();
+        type_text(&ws, "kept in the copy: day", cx);
+        assert!(!offered(&ws, cx));
+        ws.update(cx, |ws, cx| ws.select_day(next, cx));
+        cx.run_until_parked();
+        assert_eq!(ws.read_with(cx, |ws, _| ws.selected_day), today, "still on the note");
+        assert!(offered(&ws, cx));
+
+        // More typing is not in the copy: asking again is what offers it.
+        type_text(&ws, "!", cx);
+        assert!(!offered(&ws, cx));
+        ws.update(cx, |ws, cx| ws.select_day(next, cx));
+        cx.run_until_parked();
+
+        click("leave-anyway", cx);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.selected_day), next);
+        assert_eq!(recovery_copies("kept in the copy: day!"), 1);
+        assert!(!path.exists(), "left without saving");
+        assert!(!offered(&ws, cx));
+    }
+
+    #[gpui::test]
+    fn leave_anyway_is_not_offered_without_a_recovery_copy(cx: &mut TestAppContext) {
+        let (notes, ws, cx) = open(cx);
+        let path = day_file(&ws, cx);
+        let blocked = notes.path().join("blocked");
+        std::fs::write(&blocked, "not a folder").unwrap();
+        let _busy = notes::NoteLock::acquire(&path).unwrap();
+        ws.update(cx, |ws, cx| {
+            ws.note_editor.as_ref().unwrap().update(cx, |ed, _| {
+                ed.lifecycle = notes::DocumentLifecycle::new(blocked);
+            });
+        });
+        type_text(&ws, "nowhere else", cx);
+        ws.update(cx, |ws, cx| ws.open_task_view(TaskQuery::Open, cx));
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, cx| ws.failing_save(cx).is_some()));
+        assert!(!offered(&ws, cx));
+        ws.update_in(cx, |ws, window, cx| ws.leave_anyway(window, cx));
+        assert_eq!(ws.read_with(cx, |ws, _| ws.view.clone()), PaneView::Day);
+    }
+
+    #[gpui::test]
+    fn leave_anyway_is_not_offered_after_a_good_save(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let path = day_file(&ws, cx);
+        let busy = notes::NoteLock::acquire(&path).unwrap();
+        type_text(&ws, "saved in the end", cx);
+        ws.update(cx, |ws, cx| ws.open_task_view(TaskQuery::Open, cx));
+        cx.run_until_parked();
+        assert!(offered(&ws, cx));
+        drop(busy);
+        ws.update(cx, |ws, cx| assert!(ws.flush_note_editor(cx)));
+        cx.run_until_parked();
+        assert!(!offered(&ws, cx));
+        assert!(ws.read_with(cx, |ws, _| ws.waiting.is_none()));
+        assert!(on_disk(&path).contains("saved in the end"));
+    }
+
+    #[gpui::test]
+    fn leave_anyway_closes_settings_and_keeps_the_note_open(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let path = day_file(&ws, cx);
+        let _busy = notes::NoteLock::acquire(&path).unwrap();
+        type_text(&ws, "kept in the copy: settings", cx);
+        ws.update_in(cx, |ws, window, cx| ws.open_settings(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        assert!(ws.read_with(cx, |ws, _| ws.settings_view.is_some()));
+        click("leave-anyway", cx);
+        ws.read_with(cx, |ws, cx| {
+            assert!(ws.settings_view.is_none());
+            let editor = ws.note_editor.as_ref().unwrap().read(cx);
+            assert_eq!(editor.doc(), "kept in the copy: settings");
+        });
+        assert_eq!(recovery_copies("kept in the copy: settings"), 1);
+    }
+
+    #[gpui::test]
+    fn leave_anyway_quits_without_saving_again(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let path = day_file(&ws, cx);
+        let busy = notes::NoteLock::acquire(&path).unwrap();
+        type_text(&ws, "kept in the copy: quit", cx);
+        cx.simulate_keystrokes(&letter("q"));
+        drop(busy);
+        click("leave-anyway", cx);
+        shut_down(cx);
+        assert_eq!(recovery_copies("kept in the copy: quit"), 1);
+        assert!(!path.exists());
+    }
+
+    #[gpui::test]
+    fn a_blocked_quit_brings_the_note_out_from_behind_the_terminal(cx: &mut TestAppContext) {
+        let notes = tempfile::tempdir().unwrap();
+        let mut settings = settings(&notes);
+        settings.sessions_enabled = true;
+        let (ws, cx) = open_workspace(settings, cx);
+        let path = day_file(&ws, cx);
+        let _busy = notes::NoteLock::acquire(&path).unwrap();
+        type_text(&ws, "kept in the copy: terminal", cx);
+        ws.update_in(cx, |ws, window, cx| ws.set_layout(LayoutMode::TerminalFull, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&letter("q"));
+        assert_eq!(ws.read_with(cx, |ws, _| ws.layout), LayoutMode::Split);
+        assert!(cx.debug_bounds("leave-anyway").is_some());
+    }
+
+    #[gpui::test]
+    fn leave_anyway_covers_a_library_text_file(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open(cx);
+        let library = tempfile::tempdir().unwrap();
+        let path = library.path().join("script.rs");
+        std::fs::write(&path, "old\n").unwrap();
+        ws.update_in(cx, |ws, window, cx| {
+            ws.open_library_file(path.clone(), window, cx);
+            let input = ws.library_text.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("kept in the copy: library", window, cx));
+        });
+        cx.run_until_parked();
+        let _busy = notes::NoteLock::acquire(&path).unwrap();
+        let today = ws.read_with(cx, |ws, _| ws.selected_day);
+        ws.update(cx, |ws, cx| ws.select_day(today, cx));
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| matches!(ws.view, PaneView::Library(_))));
+        click("leave-anyway", cx);
+        assert_eq!(ws.read_with(cx, |ws, _| ws.view.clone()), PaneView::Day);
+        assert_eq!(recovery_copies("kept in the copy: library"), 1);
+        assert_eq!(on_disk(&path), "old\n");
     }
 }
