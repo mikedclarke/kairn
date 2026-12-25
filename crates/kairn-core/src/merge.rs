@@ -1,7 +1,11 @@
 //! Line-based three-way merge: how buffered edits and disk changes combine
 //! without either side being clobbered. Deliberately line-granular: a
 //! same-line collision is surfaced as a conflict rather than character-merged,
-//! because an honest banner beats a silently wrong splice.
+//! because an honest banner beats a silently wrong splice. Changes to
+//! neighbouring lines are not a collision.
+
+use std::collections::HashMap;
+use std::ops::Range;
 
 /// The outcome of a three-way merge. `conflicts` holds the local side of any
 /// hunk that collided with a disk change (the disk side is already in
@@ -12,21 +16,23 @@ pub struct Merged {
 }
 
 /// Merge two descendants of `base`: `disk` (what the file holds now) and
-/// `ours` (the edited buffer). Non-conflicting hunks combine; where both
-/// sides changed the same region differently, the disk side wins and our
-/// side is returned as a conflict. Line endings are the caller's problem:
-/// this operates on `\n` only.
+/// `ours` (the edited buffer). Changes that share no base line combine, in
+/// base order, even on neighbouring lines: an insertion at the edge of the
+/// other side's change stands beside it, and a removal next to an insertion is
+/// honoured. Where both sides changed the same base lines differently, the
+/// disk side wins and our side is returned as a conflict. Line endings are the
+/// caller's problem: this operates on `\n` only.
 pub fn merge3(base: &str, disk: &str, ours: &str) -> Merged {
     merge_with(base, disk, ours, false)
 }
 
-/// [`merge3`], except where both sides only inserted lines at the same point
-/// (a collided region whose base side is empty): there the result is disk's
-/// inserted lines followed by ours', leaving out any of our lines that are
-/// byte-identical to a line disk inserted there, and keeping our blank lines
-/// only between our kept non-blank lines. Two insertions are never a conflict.
-/// A region where either side changed or removed base lines resolves exactly
-/// as in [`merge3`] (disk wins, ours reported).
+/// [`merge3`], except where both sides inserted lines at the same point: there
+/// the result is disk's inserted lines followed by ours', leaving out the run
+/// our lines open with when disk's lines open or end with the same run, and
+/// keeping our blank lines only between our kept non-blank lines. A line of
+/// ours that disk holds elsewhere, or under another heading, stays, and a code
+/// block is left out whole or not at all. Two insertions are never a conflict.
+/// Everything else resolves exactly as in [`merge3`].
 ///
 /// This is for paths where both sides adding lines is the normal case (two
 /// devices writing into one daily note), not for the desktop editor's saves.
@@ -67,12 +73,14 @@ fn merge_with(base: &str, disk: &str, ours: &str, keep_both: bool) -> Merged {
         .filter_map(|i| Some((i, to_disk[i]?, to_ours[i]?)))
         .collect();
 
-    for (ai, aj, ak) in anchors {
-        resolve(&b[bi..ai], &d[dj..aj], &o[ok..ak], keep_both, &mut out, &mut conflicts);
-        out.push(b[ai]);
+    let end = (b.len(), d.len(), o.len());
+    for (ai, aj, ak) in anchors.into_iter().chain(std::iter::once(end)) {
+        let disk = Side::new(&d[dj..aj], &to_disk[bi..ai], dj);
+        let ours = Side::new(&o[ok..ak], &to_ours[bi..ai], ok);
+        resolve_region(&b[bi..ai], &disk, &ours, keep_both, &mut out, &mut conflicts);
+        out.extend(b.get(ai));
         (bi, dj, ok) = (ai + 1, aj + 1, ak + 1);
     }
-    resolve(&b[bi..], &d[dj..], &o[ok..], keep_both, &mut out, &mut conflicts);
 
     let trailing_newline = if ours.ends_with('\n') == base.ends_with('\n') {
         disk.ends_with('\n')
@@ -86,7 +94,136 @@ fn merge_with(base: &str, disk: &str, ours: &str, keep_both: bool) -> Merged {
     Merged { text, conflicts }
 }
 
-/// Resolve one hunk (a region between anchors) into the output.
+/// Base lines `base` became the side's lines `lines`. An insertion has an
+/// empty `base`, a removal empty `lines`.
+struct Hunk {
+    base: Range<usize>,
+    lines: Range<usize>,
+}
+
+/// One side of a region between anchors: its lines, and its changes there.
+struct Side<'t, 'a> {
+    lines: &'t [&'a str],
+    hunks: Vec<Hunk>,
+}
+
+impl<'t, 'a> Side<'t, 'a> {
+    /// `partners` holds, for each base line of the region, the line it matches
+    /// on this side, counted from `offset` lines before the region.
+    fn new(lines: &'t [&'a str], partners: &[Option<usize>], offset: usize) -> Self {
+        let mut hunks = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        let matched = partners.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)? - offset)));
+        for (mi, mj) in matched.chain(std::iter::once((partners.len(), lines.len()))) {
+            if mi > i || mj > j {
+                hunks.push(Hunk { base: i..mi, lines: j..mj });
+            }
+            (i, j) = (mi + 1, mj + 1);
+        }
+        Self { lines, hunks }
+    }
+
+    /// What the base lines `range` read as on this side, given its `hunks` there.
+    fn read(&self, base: &[&'a str], hunks: &[Hunk], range: Range<usize>) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut at = range.start;
+        for h in hunks {
+            out.extend_from_slice(&base[at..h.base.start]);
+            out.extend_from_slice(&self.lines[h.lines.clone()]);
+            at = h.base.end;
+        }
+        out.extend_from_slice(&base[at..range.end]);
+        out
+    }
+}
+
+/// Resolve a region between anchors into the output, taking apart the changes
+/// that share no base line.
+///
+/// Where a line is repeated, which copy a side removed cannot be told, and the
+/// two comparisons may name different copies for the same removal. If taking
+/// the changes apart would lose a line both sides still hold, the region is
+/// one collision instead.
+fn resolve_region<'a>(
+    base: &[&'a str],
+    disk: &Side<'_, 'a>,
+    ours: &Side<'_, 'a>,
+    keep_both: bool,
+    out: &mut Vec<&'a str>,
+    conflicts: &mut Vec<String>,
+) {
+    if disk.lines == ours.lines {
+        out.extend_from_slice(ours.lines);
+        return;
+    }
+    let mut merged = Vec::new();
+    let mut reported = Vec::new();
+    split_region(base, disk, ours, keep_both, &mut merged, &mut reported);
+
+    let kept = line_counts(merged.iter().copied().chain(reported.iter().flat_map(|c| c.split('\n'))));
+    let on_disk = line_counts(disk.lines.iter().copied());
+    let in_ours = line_counts(ours.lines.iter().copied());
+    let count = |of: &HashMap<&str, usize>, line: &str| of.get(line).copied().unwrap_or(0);
+    let lost = |l: &str| count(&kept, l) < count(&on_disk, l).min(count(&in_ours, l));
+    if base.iter().any(|l| !is_blank(l) && lost(l)) {
+        resolve(base, disk.lines, ours.lines, keep_both, out, conflicts);
+    } else {
+        out.append(&mut merged);
+        conflicts.append(&mut reported);
+    }
+}
+
+fn line_counts<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<&'l str, usize> {
+    let mut counts = HashMap::new();
+    for line in lines {
+        *counts.entry(line).or_default() += 1;
+    }
+    counts
+}
+
+/// Resolve each group of changes that meet, and each change that meets none,
+/// on its own.
+fn split_region<'a>(
+    base: &[&'a str],
+    disk: &Side<'_, 'a>,
+    ours: &Side<'_, 'a>,
+    keep_both: bool,
+    out: &mut Vec<&'a str>,
+    conflicts: &mut Vec<String>,
+) {
+    let (mut at, mut di, mut oi) = (0, 0, 0);
+    loop {
+        // An insertion comes before a change that starts at the same line.
+        let next = [disk.hunks.get(di), ours.hunks.get(oi)];
+        let Some((start, mut end)) =
+            next.into_iter().flatten().map(|h| (h.base.start, h.base.end)).min()
+        else {
+            break;
+        };
+        // Changes meet when they share a base line, or insert at one point.
+        let meets = |h: &&Hunk, end: usize| h.base.start < end || h.base == (start..end);
+        let (d0, o0) = (di, oi);
+        loop {
+            if let Some(h) = disk.hunks.get(di).filter(|h| meets(h, end)) {
+                end = end.max(h.base.end);
+                di += 1;
+            } else if let Some(h) = ours.hunks.get(oi).filter(|h| meets(h, end)) {
+                end = end.max(h.base.end);
+                oi += 1;
+            } else {
+                break;
+            }
+        }
+        out.extend_from_slice(&base[at..start]);
+        let disk_lines = disk.read(base, &disk.hunks[d0..di], start..end);
+        let our_lines = ours.read(base, &ours.hunks[o0..oi], start..end);
+        resolve(&base[start..end], &disk_lines, &our_lines, keep_both, out, conflicts);
+        at = end;
+    }
+    out.extend_from_slice(&base[at..]);
+}
+
+/// Resolve changes that meet, or one side's change alone, into the output.
 fn resolve<'a>(
     base: &[&'a str],
     disk: &[&'a str],
@@ -101,17 +238,11 @@ fn resolve<'a>(
         out.extend_from_slice(disk);
     } else if base.is_empty() && keep_both {
         out.extend_from_slice(disk);
-        // Our lines disk already inserted here are not typed twice; our blank
-        // lines survive only as spacing between lines we actually keep.
-        let kept: Vec<bool> = ours.iter().map(|l| !is_blank(l) && !disk.contains(l)).collect();
-        if let (Some(first), Some(last)) =
-            (kept.iter().position(|k| *k), kept.iter().rposition(|k| *k))
-        {
-            for (i, line) in ours.iter().enumerate().take(last + 1).skip(first) {
-                if kept[i] || is_blank(line) {
-                    out.push(line);
-                }
-            }
+        // Our blank lines survive only as spacing between lines we keep.
+        let typed: Vec<usize> = (0..ours.len()).filter(|i| !is_blank(ours[*i])).collect();
+        let kept = &typed[repeated_run(disk, ours)..];
+        if let (Some(first), Some(last)) = (kept.first(), kept.last()) {
+            out.extend_from_slice(&ours[*first..=*last]);
         }
     } else if base.is_empty() {
         out.extend_from_slice(disk);
@@ -124,6 +255,43 @@ fn resolve<'a>(
             conflicts.push(ours.join("\n"));
         }
     }
+}
+
+/// How many of our leading non-blank lines repeat what disk inserted at the
+/// same point: the longest run that both sides open with, or that disk's lines
+/// end with and ours open with. Blank lines are not compared.
+fn repeated_run(disk: &[&str], ours: &[&str]) -> usize {
+    let disk: Vec<&str> = disk.iter().copied().filter(|l| !is_blank(l)).collect();
+    let ours: Vec<&str> = ours.iter().copied().filter(|l| !is_blank(l)).collect();
+    (1..=disk.len().min(ours.len()))
+        .rev()
+        .find(|&n| {
+            let run = &ours[..n];
+            let (before, tail) = disk.split_at(disk.len() - n);
+            // Lines disk put under a heading of its own are not the ones we
+            // put under the heading above, unless the run brings its heading.
+            let same_heading = is_heading(run[0]) || !before.iter().any(|l| is_heading(l));
+            (disk.starts_with(run) || (tail == run && same_heading)) && fences_are_paired(run)
+        })
+        .unwrap_or(0)
+}
+
+/// Whether every code block that opens in `lines` also closes there.
+fn fences_are_paired(lines: &[&str]) -> bool {
+    let mut open = None;
+    for line in lines {
+        let line = line.trim();
+        let Some(mark) = ["```", "~~~"].into_iter().find(|m| line.starts_with(m)) else {
+            continue;
+        };
+        match open {
+            None => open = Some(mark),
+            // A closing fence is the marks alone.
+            Some(m) if m == mark && line.trim_start_matches(&mark[..1]).is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
+    open.is_none()
 }
 
 fn is_blank(line: &str) -> bool {
@@ -465,13 +633,20 @@ mod tests {
 
     #[test]
     fn keep_both_leaves_adjacent_non_colliding_edits_exactly_as_merge3() {
-        for (base, disk, ours) in [
-            ("top\nmiddle\nbottom\n", "top\nmiddle\nbottom\n* new agent task\n", "top edited\nmiddle\nbottom\n"),
-            ("a\nb\nc\n", "A\nb\nc\n", "a\nB\nc\n"),
-            ("a\nb\n", "a\nB\n", "a\nb\n"),
+        for (base, disk, ours, expected) in [
+            (
+                "top\nmiddle\nbottom\n",
+                "top\nmiddle\nbottom\n* new agent task\n",
+                "top edited\nmiddle\nbottom\n",
+                "top edited\nmiddle\nbottom\n* new agent task\n",
+            ),
+            ("a\nb\nc\n", "A\nb\nc\n", "a\nB\nc\n", "A\nB\nc\n"),
+            ("a\nb\n", "a\nB\n", "a\nb\n", "a\nB\n"),
         ] {
             let plain = merge3(base, disk, ours);
             let both = merge3_keep_both(base, disk, ours);
+            assert_eq!(both.text, expected, "{base:?}");
+            assert!(both.conflicts.is_empty(), "{base:?}");
             assert_eq!(both.text, plain.text, "{base:?}");
             assert_eq!(both.conflicts, plain.conflicts, "{base:?}");
         }
@@ -495,6 +670,289 @@ c
 D
 ");
         assert!(m.conflicts.is_empty());
+    }
+
+    // ---- neighbouring changes ----------------------------------------------
+
+    /// Both merges give `expected` and report nothing.
+    fn both_merge_clean(base: &str, disk: &str, ours: &str, expected: &str) {
+        for (name, m) in [
+            ("merge3", merge3(base, disk, ours)),
+            ("merge3_keep_both", merge3_keep_both(base, disk, ours)),
+        ] {
+            assert_eq!(m.text, expected, "{name}");
+            assert!(m.conflicts.is_empty(), "{name}: {:?}", m.conflicts);
+        }
+    }
+
+    #[test]
+    fn f4_a_line_added_directly_under_the_line_he_is_changing() {
+        both_merge_clean(
+            "### Todays Tasks\n* one\n* call Sam\n\n### Daily Notes\n",
+            "### Todays Tasks\n* one\n* call Sam\n* agent line\n\n### Daily Notes\n",
+            "### Todays Tasks\n* one\n* call Sam about the boiler\n\n### Daily Notes\n",
+            "### Todays Tasks\n* one\n* call Sam about the boiler\n* agent line\n\n### Daily Notes\n",
+        );
+    }
+
+    #[test]
+    fn l5_5_neighbouring_ticks() {
+        both_merge_clean(
+            "* a\n* b\n",
+            "* [x] a\n* b\n",
+            "* a\n* [x] b\n",
+            "* [x] a\n* [x] b\n",
+        );
+    }
+
+    #[test]
+    fn p05_neighbouring_ticks() {
+        both_merge_clean(
+            "* [ ] A\n* [ ] B\n",
+            "* [ ] A\n* [x] B\n",
+            "* [x] A\n* [ ] B\n",
+            "* [x] A\n* [x] B\n",
+        );
+    }
+
+    #[test]
+    fn p05_edit_beside_an_added_line() {
+        both_merge_clean(
+            "* [ ] A\n",
+            "* [ ] A\n* [ ] new\n",
+            "* [x] A\n",
+            "* [x] A\n* [ ] new\n",
+        );
+    }
+
+    #[test]
+    fn x1_a_line_he_deleted_comes_back_when_an_agent_adds_next_to_it() {
+        both_merge_clean(
+            "* a\n* b\n",
+            "* a\n* agent\n* b\n",
+            "* b\n",
+            "* agent\n* b\n",
+        );
+        // The same with the sides swapped, and with the new line above.
+        both_merge_clean("* a\n* b\n", "* b\n", "* a\n* mine\n* b\n", "* mine\n* b\n");
+        both_merge_clean("* a\n* b\n", "* a\n* agent\n* b\n", "* a\n", "* a\n* agent\n");
+    }
+
+    // ---- repeated lines under merge3_keep_both -----------------------------
+
+    fn keep_both_clean(base: &str, disk: &str, ours: &str, expected: &str) {
+        let m = merge3_keep_both(base, disk, ours);
+        assert_eq!(m.text, expected);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+    }
+
+    #[test]
+    fn p11_same_line_under_two_headings() {
+        keep_both_clean(
+            "",
+            "# Mon\n- Call Sam\n",
+            "# Mon\n- Post\n# Tue\n- Call Sam\n",
+            "# Mon\n- Call Sam\n- Post\n# Tue\n- Call Sam\n",
+        );
+    }
+
+    #[test]
+    fn p11_code_fence() {
+        keep_both_clean(
+            "",
+            "```\na\n```\n",
+            "```\nb\n```\n",
+            "```\na\n```\n```\nb\n```\n",
+        );
+    }
+
+    #[test]
+    fn p11_inserts_into_an_existing_note() {
+        keep_both_clean(
+            "# Day\n",
+            "# Day\n## Work\n- Call Sam\n",
+            "# Day\n## Home\n- Call Sam\n",
+            "# Day\n## Work\n- Call Sam\n## Home\n- Call Sam\n",
+        );
+    }
+
+    #[test]
+    fn keep_both_leaves_out_only_the_run_at_the_join() {
+        // Both sides open with the same line: once, even when disk also ends
+        // with the line we open with.
+        keep_both_clean("", "* a\n* b\n* a\n", "* a\n* c\n", "* a\n* b\n* a\n* c\n");
+        // The longer run wins: disk ends with both of our first two lines.
+        keep_both_clean("", "* a\n* x\n* a\n* b\n", "* a\n* b\n* c\n", "* a\n* x\n* a\n* b\n* c\n");
+        // Blank lines do not break a run.
+        keep_both_clean("", "* x\n* a\n* b\n", "* a\n\n* b\n\n* c\n", "* x\n* a\n* b\n* c\n");
+        // A repeat that is not where the two sides meet stays.
+        keep_both_clean("", "* a\n* b\n", "* c\n* a\n", "* a\n* b\n* c\n* a\n");
+        // Ours sits under the note's first heading, disk's under a new one.
+        keep_both_clean(
+            "# Day\n",
+            "# Day\n## Work\n- Call Sam\n",
+            "# Day\n- Call Sam\n",
+            "# Day\n## Work\n- Call Sam\n- Call Sam\n",
+        );
+    }
+
+    #[test]
+    fn keep_both_leaves_out_a_code_block_whole_or_not_at_all() {
+        // The same block at the join is not typed twice.
+        keep_both_clean(
+            "",
+            "* x\n```sh\nls\n```\n",
+            "```sh\nls\n```\n* mine\n",
+            "* x\n```sh\nls\n```\n* mine\n",
+        );
+        // A shared start that stops inside a block goes back to before it.
+        keep_both_clean(
+            "",
+            "* x\n```\nls\nmake\n```\n",
+            "* x\n```\nls\ncargo\n```\n",
+            "* x\n```\nls\nmake\n```\n```\nls\ncargo\n```\n",
+        );
+        // Disk's closing fence is not our opening one.
+        keep_both_clean("", "~~~\na\n~~~\n", "~~~\nb\n~~~\n", "~~~\na\n~~~\n~~~\nb\n~~~\n");
+    }
+
+    #[test]
+    fn two_sides_that_removed_one_of_two_equal_lines_keep_the_other() {
+        // Disk also changed the line above, so each side's comparison takes a
+        // different one of the two equal lines for the removed one.
+        let (base, disk, ours) = ("* p\n* a\n* a\n* z\n", "* P\n* a\n* z\n", "* p\n* a\n* z\n");
+        for m in [merge3(base, disk, ours), merge3_keep_both(base, disk, ours)] {
+            assert_eq!(m.text, "* P\n* a\n* z\n");
+            assert_eq!(m.conflicts, vec!["* p\n* a".to_string()]);
+        }
+    }
+
+    // ---- random merges -----------------------------------------------------
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// A line that several places in a note may hold, a blank one included.
+    fn common_line(r: &mut Rng) -> String {
+        ["", "", "* call Sam", "* post", "- note", "## Work", "## Home", "---"][r.below(8)].into()
+    }
+
+    fn code_block(r: &mut Rng) -> Vec<String> {
+        ["```", ["ls", "make"][r.below(2)], "```"].map(String::from).to_vec()
+    }
+
+    fn random_note(r: &mut Rng) -> Vec<String> {
+        let mut lines = Vec::new();
+        for _ in 0..r.below(6) {
+            match r.below(5) {
+                0 => lines.extend(code_block(r)),
+                _ => lines.push(common_line(r)),
+            }
+        }
+        lines
+    }
+
+    /// One to three edits to `base`: repeated lines, lines nothing else holds
+    /// (`tag` and `n`), whole code blocks, changed lines and removed lines.
+    fn random_edits(r: &mut Rng, base: &[String], tag: &str, n: &mut usize) -> Vec<String> {
+        let mut lines = base.to_vec();
+        for _ in 0..1 + r.below(3) {
+            *n += 1;
+            let at = r.below(lines.len() + 1);
+            match r.below(8) {
+                0 | 1 => lines.insert(at, common_line(r)),
+                2 => lines.insert(at, format!("{tag}{n}")),
+                3 => {
+                    let block = code_block(r);
+                    lines.splice(at..at, block);
+                }
+                4 | 5 if at < lines.len() => lines[at] = format!("{} {tag}{n}", lines[at]),
+                6 if at < lines.len() => {
+                    lines.remove(at);
+                }
+                7 if at < lines.len() => {
+                    let end = (at + 1 + r.below(3)).min(lines.len());
+                    lines.drain(at..end);
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    fn note_text(lines: &[String]) -> String {
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    /// The non-blank lines of `side` a merge has to keep: all but the base
+    /// lines the `other` side removed.
+    fn owed<'a>(base: &[&str], side: &[&'a str], other: &[&str]) -> Vec<&'a str> {
+        let mut kept_by_other = vec![false; base.len()];
+        for (i, _) in lcs_pairs(base, other) {
+            kept_by_other[i] = true;
+        }
+        let mut owed = vec![true; side.len()];
+        for (i, j) in lcs_pairs(base, side) {
+            owed[j] = kept_by_other[i];
+        }
+        side.iter().zip(owed).filter(|(l, owed)| *owed && !is_blank(l)).map(|(l, _)| *l).collect()
+    }
+
+    fn holds_in_order(text: &str, lines: &[&str]) -> bool {
+        let mut rest = text.lines();
+        lines.iter().all(|l| rest.any(|t| t == *l))
+    }
+
+    #[test]
+    fn random_merges_lose_no_line_without_a_report() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut n = 0;
+        let (mut clean, mut reported) = (0, 0);
+        for _ in 0..100_000 {
+            let base = random_note(&mut r);
+            let disk = note_text(&random_edits(&mut r, &base, "disk", &mut n));
+            let ours = note_text(&random_edits(&mut r, &base, "ours", &mut n));
+            let base = note_text(&base);
+            let [b, d, o] = [&base, &disk, &ours].map(|t| t.lines().collect::<Vec<_>>());
+            let (from_disk, from_ours) = (owed(&b, &d, &o), owed(&b, &o, &d));
+            for (name, m) in [
+                ("merge3", merge3(&base, &disk, &ours)),
+                ("merge3_keep_both", merge3_keep_both(&base, &disk, &ours)),
+            ] {
+                let case = || {
+                    format!(
+                        "{name}\nbase {base:?}\ndisk {disk:?}\nours {ours:?}\ntext {:?}\nconflicts {:?}",
+                        m.text, m.conflicts
+                    )
+                };
+                assert!(holds_in_order(&m.text, &from_disk), "a disk line is gone: {}", case());
+                if m.conflicts.is_empty() {
+                    clean += 1;
+                    // In order, so a repeated line counts once for each place
+                    // it was in, and a code block keeps both its fences.
+                    assert!(holds_in_order(&m.text, &from_ours), "a line of ours is gone: {}", case());
+                } else {
+                    reported += 1;
+                    let count = |l: &str| {
+                        let all = m.text.lines().chain(m.conflicts.iter().flat_map(|c| c.lines()));
+                        all.filter(|t| *t == l).count()
+                    };
+                    for l in &from_ours {
+                        let owed = from_ours.iter().filter(|x| *x == l).count();
+                        assert!(count(l) >= owed, "{l:?} went unreported: {}", case());
+                    }
+                }
+            }
+        }
+        assert!(clean > 10_000 && reported > 10_000, "{clean} clean, {reported} reported");
     }
 
     // ---- adopt_seeded ------------------------------------------------------

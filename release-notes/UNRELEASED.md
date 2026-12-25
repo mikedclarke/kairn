@@ -26,3 +26,5 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 - Ticking a task above the cursor no longer moves the cursor away from its text.
 - Typing after dragging a line goes into its text instead of in front of its checkbox.
 - A blank day's template is fitted into the real note when it arrives, instead of doubling its headings.
+- Edits to neighbouring lines both stand when a note changes from outside while you type.
+- A line you delete stays deleted when another line is added next to it.
