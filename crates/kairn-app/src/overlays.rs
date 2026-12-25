@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::{
     WindowExt, h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Enter, Input, InputEvent, InputState},
 };
 use chrono::Local;
 use kairn_core as notes;
@@ -43,7 +43,13 @@ pub enum Overlay {
         /// the vault's so notes stay on top. The keyboard selection runs
         /// across both lists.
         lib_hits: Vec<notes::SearchHit>,
+        /// The text the results are for: the box can be ahead of them.
+        results_query: String,
         selected: usize,
+        /// Enter was pressed before the results for the text in the box were
+        /// in; it acts when they land. Holds whether it was the "open beside
+        /// the terminal" form.
+        held_enter: Option<bool>,
         /// Bumped per keystroke; a finished search only lands if it is
         /// still the latest, so slow results never overwrite fresh ones.
         generation: u64,
@@ -302,114 +308,16 @@ impl Workspace {
             let sub = cx.subscribe_in(
                 &input,
                 window,
-                |this, state, ev: &InputEvent, window, cx| {
+                |this, _, ev: &InputEvent, window, cx| {
                     match ev {
                         InputEvent::Change => {
-                            let query = state.read(cx).value().to_string();
-                            let root = this.notes_root.clone();
-                            let lib_roots = this.settings.library_roots();
-                            let Some(Overlay::Switcher { generation, _search, .. }) =
-                                &mut this.overlay
-                            else {
-                                return;
-                            };
-                            *generation += 1;
-                            let generation = *generation;
-                            // Debounced and off the UI thread: the search
-                            // reads the vault and the library roots, which
-                            // must not run per keystroke in the input
-                            // handler.
-                            *_search = Some(cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(120))
-                                    .await;
-                                let results = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        (
-                                            notes::search_notes(&root, &query, 12),
-                                            notes::search_library(&lib_roots, &query, 8),
-                                        )
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |ws, cx| {
-                                    if let Some(Overlay::Switcher {
-                                        hits,
-                                        lib_hits,
-                                        selected,
-                                        generation: current,
-                                        ..
-                                    }) = &mut ws.overlay
-                                        && *current == generation
-                                    {
-                                        (*hits, *lib_hits) = results;
-                                        *selected = 0;
-                                        cx.notify();
-                                    }
-                                });
-                            }));
+                            if let Some(Overlay::Switcher { held_enter, .. }) = &mut this.overlay {
+                                *held_enter = None;
+                            }
+                            this.start_search(SEARCH_DEBOUNCE, window, cx);
                         }
                         InputEvent::PressEnter { secondary } => {
-                            let query = state.read(cx).value().trim().to_string();
-                            // The selection runs vault hits first, then the
-                            // library group; the hit carries where it came
-                            // from so Enter opens it the right way.
-                            let (hit, moved) = match &this.overlay {
-                                Some(Overlay::Switcher { hits, lib_hits, selected, .. }) => {
-                                    let picked = if *selected < hits.len() {
-                                        hits.get(*selected).cloned().map(|h| (h, false))
-                                    } else {
-                                        lib_hits
-                                            .get(*selected - hits.len())
-                                            .cloned()
-                                            .map(|h| (h, true))
-                                    }
-                                    .or_else(|| hits.first().cloned().map(|h| (h, false)))
-                                    .or_else(|| {
-                                        lib_hits.first().cloned().map(|h| (h, true))
-                                    });
-                                    (picked, *selected > 0)
-                                }
-                                _ => (None, false),
-                            };
-                            // A date-shaped query jumps straight to that day
-                            // (unless the user arrowed onto a result).
-                            if !moved
-                                && let Some(date) = notes::parse_day_query(
-                                    &query,
-                                    Local::now().date_naive(),
-                                )
-                            {
-                                this.select_day(date, cx);
-                                if *secondary {
-                                    this.layout = LayoutMode::Split;
-                                }
-                                this.close_overlays_into_document(window, cx);
-                                return;
-                            }
-                            if let Some((hit, from_library)) = hit {
-                                if from_library {
-                                    this.open_library_file(hit.path.clone(), window, cx);
-                                    this.close_overlays_into_document(window, cx);
-                                } else {
-                                    this.open_search_hit(&hit, window, cx);
-                                }
-                                // Secondary Enter opens beside the terminal,
-                                // whatever layout we came from.
-                                if *secondary {
-                                    this.layout = LayoutMode::Split;
-                                }
-                                return;
-                            }
-                            // No note hit: the first session whose label
-                            // matches wins, so "her" still reaches "herdr".
-                            if !query.is_empty()
-                                && let Some(i) = this.sessions.iter().position(|s| {
-                                    notes::fuzzy_score(&query, &s.label()).is_some()
-                                })
-                            {
-                                this.pick_session(i, window, cx);
-                            }
+                            this.switcher_enter(*secondary, window, cx);
                         }
                         _ => {}
                     }
@@ -421,11 +329,131 @@ impl Workspace {
                 _sub: sub,
                 hits: Vec::new(),
                 lib_hits: Vec::new(),
+                results_query: String::new(),
                 selected: 0,
+                held_enter: None,
                 generation: 0,
                 _search: None,
             });
             cx.notify();
+        }
+    }
+
+    /// Search for the text in the switcher's box, after `wait`. Off the UI
+    /// thread: the search reads the vault and the library roots, which must
+    /// not run per keystroke in the input handler.
+    fn start_search(&mut self, wait: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.notes_root.clone();
+        let lib_roots = self.settings.library_roots();
+        let Some(Overlay::Switcher { input, generation, _search, .. }) = &mut self.overlay else {
+            return;
+        };
+        let query = input.read(cx).value().trim().to_string();
+        *generation += 1;
+        let generation = *generation;
+        *_search = Some(cx.spawn_in(window, async move |this, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let (query, results) = cx
+                .background_executor()
+                .spawn(async move {
+                    let results = (
+                        notes::search_notes(&root, &query, 12),
+                        notes::search_library(&lib_roots, &query, 8),
+                    );
+                    (query, results)
+                })
+                .await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let Some(Overlay::Switcher {
+                    hits,
+                    lib_hits,
+                    results_query,
+                    selected,
+                    held_enter,
+                    generation: current,
+                    ..
+                }) = &mut ws.overlay
+                else {
+                    return;
+                };
+                if *current != generation {
+                    return;
+                }
+                (*hits, *lib_hits) = results;
+                *results_query = query;
+                *selected = 0;
+                let held = held_enter.take();
+                cx.notify();
+                if let Some(secondary) = held {
+                    ws.switcher_enter(secondary, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// Enter in the switcher: jump to a typed day, else open the selected
+    /// result, else go to a session whose label matches.
+    fn switcher_enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Switcher { input, hits, lib_hits, results_query, selected, .. }) =
+            &self.overlay
+        else {
+            return;
+        };
+        let query = input.read(cx).value().trim().to_string();
+        let action = enter_action(&query, results_query, hits.len() + lib_hits.len(), *selected);
+        // A date-shaped query jumps straight to that day (unless the user
+        // arrowed onto a result).
+        let moved = matches!(action, EnterAction::Open(i) if i > 0);
+        if !moved
+            && let Some(date) = notes::parse_day_query(&query, Local::now().date_naive())
+        {
+            self.select_day(date, cx);
+            if secondary {
+                self.layout = LayoutMode::Split;
+            }
+            self.close_overlays_into_document(window, cx);
+            return;
+        }
+        match action {
+            EnterAction::Wait => {
+                let Some(Overlay::Switcher { held_enter, .. }) = &mut self.overlay else {
+                    return;
+                };
+                // Enter says the typing is done, so the search starts now. A
+                // repeated Enter leaves the search it is waiting for alone.
+                if held_enter.replace(secondary).is_none() {
+                    self.start_search(Duration::ZERO, window, cx);
+                }
+            }
+            EnterAction::Open(i) => {
+                // The selection runs vault hits first, then the library group.
+                if let Some(hit) = hits.get(i).cloned() {
+                    self.open_search_hit(&hit, window, cx);
+                } else {
+                    let path = lib_hits[i - hits.len()].path.clone();
+                    self.open_library_file(path, window, cx);
+                    self.close_overlays_into_document(window, cx);
+                }
+                // Secondary Enter opens beside the terminal, whatever layout
+                // we came from.
+                if secondary {
+                    self.layout = LayoutMode::Split;
+                }
+            }
+            // No note hit: the first session whose label matches wins, so
+            // "her" still reaches "herdr".
+            EnterAction::NoHit => {
+                if !query.is_empty()
+                    && let Some(i) = self
+                        .sessions
+                        .iter()
+                        .position(|s| notes::fuzzy_score(&query, &s.label()).is_some())
+                {
+                    self.pick_session(i, window, cx);
+                }
+            }
         }
     }
 
@@ -789,7 +817,8 @@ impl Workspace {
     }
 
     pub(crate) fn render_switcher(&self, t: &KairnTheme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let Some(Overlay::Switcher { input, hits, lib_hits, selected, .. }) = &self.overlay
+        let Some(Overlay::Switcher { input, hits, lib_hits, results_query, selected, .. }) =
+            &self.overlay
         else {
             return None;
         };
@@ -810,6 +839,10 @@ impl Workspace {
             // selection; with no results they fall through to the input.
             .on_action(cx.listener(|this, _: &InputUp, _, cx| this.switcher_move(-1, cx)))
             .on_action(cx.listener(|this, _: &InputDown, _, cx| this.switcher_move(1, cx)))
+            // The input reports Enter as an event and passes the key up. Left
+            // unhandled it comes back as a typed line break, and new text
+            // takes a held Enter back.
+            .on_action(|_: &Enter, _, _| {})
             .rounded(px(12.))
             .border_1()
             .border_color(t.border)
@@ -907,13 +940,7 @@ impl Workspace {
             for (i, hit) in hits.iter().enumerate() {
                 let hit = hit.clone();
                 let icon = if hit.date.is_some() { "◷" } else { "≡" };
-                let snippet: Option<String> = hit.snippet.as_ref().map(|s| {
-                    let mut short: String = s.chars().take(48).collect();
-                    if short.len() < s.len() {
-                        short.push('…');
-                    }
-                    short
-                });
+                let snippet = hit.snippet.as_ref().map(|line| snippet_around(line, results_query));
                 card = card.child(
                     switcher_item(t, ("switcher-hit", i), cx)
                         .when(i == selected, |d| d.bg(t.sel))
@@ -941,13 +968,7 @@ impl Workspace {
             for (i, hit) in lib_hits.iter().enumerate() {
                 let combined = hits.len() + i;
                 let path = hit.path.clone();
-                let snippet: Option<String> = hit.snippet.as_ref().map(|s| {
-                    let mut short: String = s.chars().take(48).collect();
-                    if short.len() < s.len() {
-                        short.push('…');
-                    }
-                    short
-                });
+                let snippet = hit.snippet.as_ref().map(|line| snippet_around(line, results_query));
                 card = card.child(
                     switcher_item(t, ("switcher-lib-hit", i), cx)
                         .when(combined == selected, |d| d.bg(t.sel))
@@ -1053,6 +1074,63 @@ impl Workspace {
     }
 }
 
+/// How long the switcher waits for more typing before it searches.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// What Enter does in the switcher.
+#[derive(Debug, PartialEq, Eq)]
+enum EnterAction {
+    /// Open this result, counted across the notes and then the library.
+    Open(usize),
+    /// The results are for other text: act when the right ones land.
+    Wait,
+    /// The search is done and found nothing.
+    NoHit,
+}
+
+/// `hits` is how many results are listed, and `results_query` the text they
+/// were found for.
+fn enter_action(query: &str, results_query: &str, hits: usize, selected: usize) -> EnterAction {
+    if query != results_query {
+        EnterAction::Wait
+    } else if hits == 0 {
+        EnterAction::NoHit
+    } else {
+        EnterAction::Open(if selected < hits { selected } else { 0 })
+    }
+}
+
+/// The part of a matching line a result row has room for: a few words before
+/// the match, then what follows it.
+fn snippet_around(line: &str, query: &str) -> String {
+    const ROOM: usize = 48;
+    const WORDS_BEFORE: usize = 3;
+    if line.chars().count() <= ROOM {
+        return line.to_string();
+    }
+    let at = notes::find_match(line, query).map_or(0, |found| found.range.start);
+    // Never so far back that the match itself falls outside the room.
+    let most_before = ROOM.saturating_sub(query.chars().count()).min(ROOM / 2);
+    let mut start = at;
+    let mut words = 0;
+    for (i, c) in line[..at].char_indices().rev().take(most_before) {
+        let word_starts =
+            !c.is_whitespace() && line[..i].chars().next_back().is_none_or(char::is_whitespace);
+        if word_starts {
+            start = i;
+            words += 1;
+            if words == WORDS_BEFORE {
+                break;
+            }
+        }
+    }
+    let rest = &line[start..];
+    let shown: String = rest.chars().take(ROOM).collect();
+    let before = if start > 0 { "…" } else { "" };
+    let after = if shown.len() < rest.len() { "…" } else { "" };
+    format!("{before}{shown}{after}")
+}
+
 /// The click-away backdrop shared by both switcher states.
 fn switcher_backdrop(
     ws: &Workspace,
@@ -1092,4 +1170,148 @@ fn shell_name() -> &'static str {
             })
             .unwrap_or_else(|| "shell".into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{open_workspace, settings};
+    use crate::workspace::PaneView;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn enter_waits_for_the_results_of_the_text_typed() {
+        assert_eq!(enter_action("budget", "b", 3, 0), EnterAction::Wait);
+        assert_eq!(enter_action("budget", "b", 3, 2), EnterAction::Wait);
+        assert_eq!(enter_action("budget", "", 0, 0), EnterAction::Wait);
+        assert_eq!(enter_action("budget", "budget", 3, 2), EnterAction::Open(2));
+        assert_eq!(enter_action("budget", "budget", 3, 3), EnterAction::Open(0));
+        assert_eq!(enter_action("budget", "budget", 0, 0), EnterAction::NoHit);
+    }
+
+    #[test]
+    fn a_snippet_starts_a_few_words_before_the_match() {
+        let long = "one two three four five six seven eight nine ten eleven twelve seo";
+        assert_eq!(snippet_around(long, "seo"), "…ten eleven twelve seo");
+        // The whole word, not the first letters that happen to match.
+        let line = "a museo visit, then a long walk home before writing the SEO report for the week ahead";
+        assert_eq!(snippet_around(line, "seo"), "…before writing the SEO report for the week ahead");
+        // A long word before the match never pushes the match out.
+        let link = format!("https://a.b/{} seo", "x".repeat(80));
+        assert_eq!(snippet_around(&link, "seo"), "…seo");
+        // Short lines, early matches and lines without one start at the start.
+        assert_eq!(snippet_around("the seo budget", "seo"), "the seo budget");
+        let early = format!("the seo budget {}", "and more ".repeat(10));
+        assert!(snippet_around(&early, "seo").starts_with("the seo budget"));
+        assert!(snippet_around(&early, "seo").ends_with('…'));
+        assert!(snippet_around(&early, "absent").starts_with("the seo budget"));
+        let accents = format!("{} été", "é".repeat(70));
+        assert_eq!(snippet_around(&accents, "ÉTÉ"), "…été");
+    }
+
+    fn open_switcher<'a>(
+        titles: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<Workspace>, &'a mut VisualTestContext) {
+        let notes = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(notes.path().join("Notes")).unwrap();
+        for title in titles {
+            std::fs::write(notes.path().join(format!("Notes/{title}.md")), "text\n").unwrap();
+        }
+        let (ws, cx) = open_workspace(settings(&notes), cx);
+        ws.update_in(cx, |ws, window, cx| ws.on_toggle_switcher(&ToggleSwitcher, window, cx));
+        cx.run_until_parked();
+        (notes, ws, cx)
+    }
+
+    /// Give a search the time it waits for more typing.
+    fn let_results_land(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+
+    fn open_title(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+        ws.read_with(cx, |ws, _| match &ws.view {
+            PaneView::Note(path) => {
+                path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+            }
+            _ => None,
+        })
+    }
+
+    fn switcher_input(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<InputState> {
+        ws.read_with(cx, |ws, _| match &ws.overlay {
+            Some(Overlay::Switcher { input, .. }) => input.clone(),
+            _ => panic!("the switcher is closed"),
+        })
+    }
+
+    #[gpui::test]
+    fn enter_opens_the_text_typed_not_the_last_results(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open_switcher(&["Bread", "Budget"], cx);
+        cx.simulate_input("b");
+        let_results_land(cx);
+        cx.simulate_input("udget");
+        cx.simulate_keystrokes("enter");
+        let_results_land(cx);
+        assert_eq!(open_title(&ws, cx).as_deref(), Some("Budget"));
+        assert!(ws.read_with(cx, |ws, _| ws.overlay.is_none()));
+    }
+
+    #[gpui::test]
+    fn typing_after_enter_takes_the_enter_back(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open_switcher(&["Bread", "Budget"], cx);
+        cx.simulate_input("b");
+        let_results_land(cx);
+        cx.simulate_input("ud");
+        let input = switcher_input(&ws, cx);
+        cx.update(|window, cx| {
+            input.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary: false }));
+            input.update(cx, |input, cx| input.replace("get", window, cx));
+        });
+        cx.run_until_parked();
+        let_results_land(cx);
+        assert_eq!(open_title(&ws, cx), None);
+        let input = switcher_input(&ws, cx);
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "budget");
+    }
+
+    #[gpui::test]
+    fn a_held_enter_keeps_its_open_beside_the_terminal_form(cx: &mut TestAppContext) {
+        for (secondary, layout) in [(false, LayoutMode::NotesFull), (true, LayoutMode::Split)] {
+            let (_notes, ws, cx) = open_switcher(&["Budget"], cx);
+            ws.update(cx, |ws, _| ws.layout = LayoutMode::NotesFull);
+            cx.simulate_input("budget");
+            let input = switcher_input(&ws, cx);
+            input.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary }));
+            cx.run_until_parked();
+            let_results_land(cx);
+            assert_eq!(open_title(&ws, cx).as_deref(), Some("Budget"));
+            assert!(ws.read_with(cx, |ws, _| ws.layout == layout));
+        }
+    }
+
+    #[gpui::test]
+    fn a_held_enter_that_finds_nothing_leaves_the_switcher_open(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open_switcher(&["Budget"], cx);
+        cx.simulate_input("b");
+        let_results_land(cx);
+        cx.simulate_input("zzz");
+        cx.simulate_keystrokes("enter");
+        let_results_land(cx);
+        assert_eq!(open_title(&ws, cx), None);
+        switcher_input(&ws, cx);
+    }
+
+    #[gpui::test]
+    fn a_date_jumps_at_once_whatever_the_last_results_were(cx: &mut TestAppContext) {
+        let (_notes, ws, cx) = open_switcher(&["2027 budget", "2027 plan"], cx);
+        cx.simulate_input("2027");
+        let_results_land(cx);
+        cx.simulate_keystrokes("down");
+        cx.simulate_input("-03-05");
+        cx.simulate_keystrokes("enter");
+        let day = ws.read_with(cx, |ws, _| ws.selected_day);
+        assert_eq!(day, chrono::NaiveDate::from_ymd_opt(2027, 3, 5).unwrap());
+    }
 }

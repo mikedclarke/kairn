@@ -548,10 +548,16 @@ pub fn fuzzy_score(needle: &str, haystack: &str) -> Option<i64> {
 
 /// A day typed as a search query: `today`, `tomorrow`, `yesterday`, ISO
 /// (`2026-08-12`), or a human month-day like `aug 12`, `12 Aug`, or
-/// `August 12 2027`; a missing year means this year. `None` when the query
-/// isn't date-shaped.
+/// `August 12 2027`. With no year it is the nearest such day to today, among
+/// last year, this year, and next year. `None` when the query isn't
+/// date-shaped, names a day none of those years has, or gives a year before
+/// 1900: `jan 2027` would otherwise read as 20 January in the year 27.
 pub fn parse_day_query(query: &str, today: NaiveDate) -> Option<NaiveDate> {
     const FORMATS: [&str; 4] = ["%d %b %Y", "%b %d %Y", "%d %B %Y", "%B %d %Y"];
+    const FIRST_YEAR: i32 = 1900;
+    let month_day_year = |text: &str| {
+        FORMATS.iter().find_map(|fmt| NaiveDate::parse_from_str(text, fmt).ok())
+    };
     let q = query.trim();
     if q.is_empty() {
         return None;
@@ -562,21 +568,16 @@ pub fn parse_day_query(query: &str, today: NaiveDate) -> Option<NaiveDate> {
         "yesterday" => return today.pred_opt(),
         _ => {}
     }
-    if let Ok(date) = NaiveDate::parse_from_str(q, "%Y-%m-%d") {
-        return Some(date);
+    if let Some(date) =
+        NaiveDate::parse_from_str(q, "%Y-%m-%d").ok().or_else(|| month_day_year(q))
+    {
+        return (date.year() >= FIRST_YEAR).then_some(date);
     }
-    for fmt in FORMATS {
-        if let Ok(date) = NaiveDate::parse_from_str(q, fmt) {
-            return Some(date);
-        }
-    }
-    let with_year = format!("{q} {}", today.format("%Y"));
-    for fmt in FORMATS {
-        if let Ok(date) = NaiveDate::parse_from_str(&with_year, fmt) {
-            return Some(date);
-        }
-    }
-    None
+    // This year comes first, so it wins a tie.
+    [today.year(), today.year() - 1, today.year() + 1]
+        .into_iter()
+        .filter_map(|year| month_day_year(&format!("{q} {year}")))
+        .min_by_key(|date| (*date - today).num_days().abs())
 }
 
 /// One switcher search result.
@@ -590,9 +591,142 @@ pub struct SearchHit {
     pub snippet: Option<String>,
 }
 
-/// Search over every note: fuzzy title matches first, best score wins
-/// (ties by name), then one plain-substring body match per file (dailies
-/// newest first, then period notes, then notes), capped at `limit`.
+/// What a search found: the hits that fit its limit, and how many notes
+/// matched in all.
+#[derive(Clone, Debug, Default)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    pub total: usize,
+}
+
+/// How a note matched, best first. The order is the order results are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MatchKind {
+    /// The title holds the query as a whole word.
+    TitleWord,
+    /// The title holds it inside a longer word.
+    TitlePart,
+    /// The text holds it as a whole word.
+    TextWord,
+    /// The text holds it inside a longer word.
+    TextPart,
+    /// The title only has its letters in order.
+    TitleLoose,
+}
+
+pub(crate) type Ranked = (MatchKind, i64, SearchHit);
+
+/// How a title matches the query, and its score among titles that match the
+/// same way.
+pub(crate) fn rank_title(title: &str, query: &str) -> Option<(MatchKind, i64)> {
+    let kind = match find_match(title, query) {
+        Some(found) if found.whole_word => MatchKind::TitleWord,
+        Some(_) => MatchKind::TitlePart,
+        None => MatchKind::TitleLoose,
+    };
+    let score = fuzzy_score(query, title);
+    (kind != MatchKind::TitleLoose || score.is_some()).then(|| (kind, score.unwrap_or(0)))
+}
+
+/// How a note's text matches the query, and the line to show for it: the
+/// first that holds the query as a whole word, else the first that holds it.
+pub(crate) fn rank_text(text: &str, query: &str) -> Option<(MatchKind, String)> {
+    let mut part = None;
+    for line in text.lines() {
+        match find_match(line, query) {
+            Some(found) if found.whole_word => {
+                return Some((MatchKind::TextWord, line.trim().to_string()));
+            }
+            Some(_) if part.is_none() => part = Some(line),
+            _ => {}
+        }
+    }
+    part.map(|line| (MatchKind::TextPart, line.trim().to_string()))
+}
+
+/// Rank one file by its best match. `title` is how its title matches, if it
+/// has one that does; `text` reads the file, and is called only when the text
+/// could change the answer.
+pub(crate) fn rank_file(
+    hit: SearchHit,
+    title: Option<(MatchKind, i64)>,
+    query: &str,
+    text: impl FnOnce(&Path) -> Option<String>,
+) -> Option<Ranked> {
+    if let Some((kind, score)) = title
+        && kind < MatchKind::TextWord
+    {
+        return Some((kind, score, hit));
+    }
+    match text(&hit.path).and_then(|text| rank_text(&text, query)) {
+        Some((kind, line)) => Some((kind, 0, SearchHit { snippet: Some(line), ..hit })),
+        None => title.map(|(kind, score)| (kind, score, hit)),
+    }
+}
+
+/// Order the matches and cut them to `limit`. Titles are best score first,
+/// ties by name; text matches keep the order they came in. At least half the
+/// places are kept for text matches when there are that many, or a common
+/// word in titles would hide every note that is about it; a single place goes
+/// to the best match.
+pub(crate) fn take_ranked(mut found: Vec<Ranked>, limit: usize) -> SearchResults {
+    let is_text = |kind| matches!(kind, MatchKind::TextWord | MatchKind::TextPart);
+    found.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            if is_text(a.0) {
+                std::cmp::Ordering::Equal
+            } else {
+                b.1.cmp(&a.1).then_with(|| a.2.name.cmp(&b.2.name))
+            }
+        })
+    });
+    let total = found.len();
+    let texts = found.iter().filter(|m| is_text(m.0)).count();
+    let kept = if limit > 1 { texts.min(limit.div_ceil(2)) } else { 0 };
+    let mut titles_left = limit - kept;
+    let hits = found
+        .into_iter()
+        .filter(|(kind, ..)| {
+            if *kind > MatchKind::TitlePart {
+                return true;
+            }
+            let fits = titles_left > 0;
+            titles_left = titles_left.saturating_sub(1);
+            fits
+        })
+        .take(limit)
+        .map(|(_, _, hit)| hit)
+        .collect();
+    SearchResults { hits, total }
+}
+
+/// Every note with a title of its own (period notes, then `Notes/` files)
+/// and how that title matches, if it does.
+fn titled<'a>(
+    scan: &'a VaultScan,
+    query: &'a str,
+) -> impl Iterator<Item = (SearchHit, Option<(MatchKind, i64)>)> + 'a {
+    let notes = scan
+        .notes
+        .iter()
+        .filter_map(|(_, path)| Some((path, path.file_stem().and_then(|s| s.to_str())?)));
+    let periods = scan.periods.iter().map(|(name, path)| (path, name.as_str()));
+    periods.chain(notes).map(move |(path, name)| {
+        let hit = SearchHit {
+            path: path.clone(),
+            date: None,
+            name: name.to_string(),
+            snippet: None,
+        };
+        (hit, rank_title(name, query))
+    })
+}
+
+/// Search every note for `query`, ignoring case, capped at `limit`. In order:
+/// titles that hold it as a whole word, titles that hold it inside a word,
+/// notes whose text holds it as a whole word (dailies newest first, then
+/// period notes, then notes), notes whose text holds it inside a word, and
+/// titles that only have its letters in order.
 pub fn search_notes(root: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
     search_in(&VaultScan::new(root), query, limit)
 }
@@ -600,72 +734,116 @@ pub fn search_notes(root: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
 /// [`search_notes`] over an existing scan, so a caller that already walked
 /// the vault doesn't walk it again.
 pub fn search_in(scan: &VaultScan, query: &str, limit: usize) -> Vec<SearchHit> {
-    let trimmed = query.trim();
-    let q = trimmed.to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let files = &scan.notes;
-    let periods = &scan.periods;
-    let mut titled: Vec<(i64, SearchHit)> = files
-        .iter()
-        .filter_map(|(_, path)| {
-            let stem = path.file_stem().and_then(|s| s.to_str())?;
-            let score = fuzzy_score(trimmed, stem)?;
-            Some((score, SearchHit {
-                path: path.clone(),
-                date: None,
-                name: stem.to_string(),
-                snippet: None,
-            }))
-        })
-        .chain(periods.iter().filter_map(|(name, path)| {
-            let score = fuzzy_score(trimmed, name)?;
-            Some((score, SearchHit {
-                path: path.clone(),
-                date: None,
-                name: name.clone(),
-                snippet: None,
-            }))
-        }))
-        .collect();
-    titled.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    let mut out: Vec<SearchHit> =
-        titled.into_iter().take(limit).map(|(_, hit)| hit).collect();
-    if out.len() >= limit {
-        return out;
+    search_counted(scan, query, limit).hits
+}
+
+/// [`search_in`] that also says how many notes matched, so a caller can tell
+/// when the limit cut the list.
+pub fn search_counted(scan: &VaultScan, query: &str, limit: usize) -> SearchResults {
+    let query = query.trim();
+    if query.is_empty() {
+        return SearchResults::default();
     }
     let mut days: Vec<(&NaiveDate, &PathBuf)> = scan.days.iter().collect();
     days.sort_unstable_by(|a, b| b.0.cmp(a.0));
-    let dailies = days.into_iter().map(|(d, p)| (p.clone(), Some(*d)));
-    let title_hits: HashSet<PathBuf> = out.iter().map(|h| h.path.clone()).collect();
-    let period_bodies = periods
-        .iter()
-        .filter(|(_, p)| !title_hits.contains(p))
-        .map(|(_, p)| (p.clone(), None));
-    let notes = files
-        .iter()
-        .filter(|(_, p)| !title_hits.contains(p))
-        .map(|(_, p)| (p.clone(), None));
-    for (path, date) in dailies.chain(period_bodies).chain(notes) {
-        if out.len() >= limit {
-            break;
-        }
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Some(line) = text.lines().find(|l| contains_insensitive(l, &q)) else {
-            continue;
+    let dailies = days.into_iter().map(|(date, path)| {
+        let hit = SearchHit {
+            path: path.clone(),
+            date: Some(*date),
+            name: date.format("%-d %b %Y").to_string(),
+            snippet: None,
         };
-        let name = match date {
-            Some(d) => d.format("%-d %b %Y").to_string(),
-            None => path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string(),
-        };
-        out.push(SearchHit { path, date, name, snippet: Some(line.trim().to_string()) });
+        (hit, None)
+    });
+    let found = dailies
+        .chain(titled(scan, query))
+        .filter_map(|(hit, title)| {
+            rank_file(hit, title, query, |path| fs::read_to_string(path).ok())
+        })
+        .collect();
+    take_ranked(found, limit)
+}
+
+/// Search note titles only, best match first: for suggesting a title when
+/// one was mistyped. Daily notes have no title of their own.
+pub fn search_titles(root: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
     }
-    out
+    let found = titled(&VaultScan::new(root), query)
+        .filter_map(|(hit, title)| title.map(|(kind, score)| (kind, score, hit)))
+        .collect();
+    take_ranked(found, limit).hits
+}
+
+/// Where a query sits in a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextMatch {
+    /// Byte range in the text searched.
+    pub range: std::ops::Range<usize>,
+    /// Whether the match is a whole word there, not part of a longer one.
+    pub whole_word: bool,
+}
+
+/// Find `query` in `text`, ignoring case: the first place it stands as a
+/// whole word, else the first place it appears at all.
+pub fn find_match(text: &str, query: &str) -> Option<TextMatch> {
+    let (first, last) = (query.chars().next()?, query.chars().next_back()?);
+    let mut part = None;
+    let mut check = |start: usize, end: usize| {
+        // An edge is inside a word only when there are letters or digits on
+        // both sides of it.
+        let joined = |inside: char, outside: Option<char>| {
+            inside.is_alphanumeric() && outside.is_some_and(char::is_alphanumeric)
+        };
+        let whole_word = !joined(first, text[..start].chars().next_back())
+            && !joined(last, text[end..].chars().next());
+        let found = TextMatch { range: start..end, whole_word };
+        if whole_word {
+            return Some(found);
+        }
+        part.get_or_insert(found);
+        None
+    };
+    // ASCII is compared in place: this runs over every line of every note.
+    let whole = if query.is_ascii() {
+        let n = query.as_bytes();
+        text.as_bytes()
+            .windows(n.len())
+            .enumerate()
+            .filter(|(_, w)| w.eq_ignore_ascii_case(n))
+            .find_map(|(start, _)| check(start, start + n.len()))
+    } else {
+        let needle: Vec<char> = query.chars().flat_map(fold_case).collect();
+        text.char_indices().find_map(|(start, _)| {
+            let len = folded_prefix_len(&text[start..], &needle)?;
+            check(start, start + len)
+        })
+    };
+    whole.or(part)
+}
+
+/// Lower case for matching. The two lower-case forms of sigma count as one:
+/// which is written depends on where in the word it falls.
+fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
+}
+
+/// The length in bytes of the start of `text` that folds to `needle`.
+fn folded_prefix_len(text: &str, needle: &[char]) -> Option<usize> {
+    let mut left = needle.iter();
+    for (at, c) in text.char_indices() {
+        if left.as_slice().is_empty() {
+            return Some(at);
+        }
+        for folded in fold_case(c) {
+            if left.next().is_some_and(|n| *n != folded) {
+                return None;
+            }
+        }
+    }
+    left.as_slice().is_empty().then_some(text.len())
 }
 
 /// Case-insensitive substring test against an already-lowercased needle,
@@ -942,5 +1120,155 @@ mod tests {
 
         assert_eq!(search_notes(&root.0, "  ", 10).len(), 0);
         assert_eq!(search_notes(&root.0, "alpha", 1).len(), 1);
+    }
+
+    #[test]
+    fn f5_search_skips_bodies() {
+        let root = ScratchRoot::new("search-bodies");
+        // Titles that hold s, e and o in order but not the word.
+        for i in 0..12 {
+            root.write(&format!("Notes/Site review notes {i}.md"), "nothing here\n");
+        }
+        root.write("Calendar/20261224.md", "* seo report\n");
+        root.write("Notes/Budget.md", "the seo budget\n");
+        let hits = search_notes(&root.0, "seo", 12);
+        assert!(hits.iter().any(|h| h.snippet.is_some()), "{hits:?}");
+    }
+
+    #[test]
+    fn f1_body_matches_are_not_crowded_out_by_scattered_titles() {
+        let root = ScratchRoot::new("search-crowded");
+        for i in 0..25 {
+            root.write(&format!("Notes/Invoice batch {i:02}.md"), "nothing\n");
+        }
+        root.write("Notes/Money.md", "the VAT return\n");
+        let hits = search_notes(&root.0, "vat", 20);
+        let money = hits.iter().find(|h| h.name == "Money");
+        assert_eq!(money.and_then(|h| h.snippet.as_deref()), Some("the VAT return"), "{hits:?}");
+    }
+
+    #[test]
+    fn a_whole_word_in_the_text_ranks_above_part_words() {
+        let root = ScratchRoot::new("search-whole-word");
+        for i in 0..25 {
+            root.write(&format!("Notes/Aa {i:02}.md"), "something similar\n");
+        }
+        root.write("Notes/Zz.md", "a similar line\nthe sim test\n");
+        let hits = search_notes(&root.0, "sim", 20);
+        assert_eq!(hits.len(), 20);
+        assert_eq!(hits[0].name, "Zz");
+        // The line shown is the one that holds the word itself.
+        assert_eq!(hits[0].snippet.as_deref(), Some("the sim test"));
+    }
+
+    #[test]
+    fn title_matches_leave_half_the_places_to_text_matches() {
+        let root = ScratchRoot::new("search-half");
+        for i in 0..30 {
+            root.write(&format!("Notes/Acme {i:02}.md"), "nothing\n");
+            root.write(&format!("Notes/Call {i:02}.md"), "rang acme\n");
+        }
+        let texts = |limit| {
+            let hits = search_notes(&root.0, "acme", limit);
+            assert_eq!(hits.len(), limit);
+            hits.iter().filter(|h| h.snippet.is_some()).count()
+        };
+        assert_eq!(texts(20), 10);
+        assert_eq!(texts(5), 3);
+    }
+
+    #[test]
+    fn search_orders_the_five_kinds_of_match() {
+        let root = ScratchRoot::new("search-order");
+        root.write("Notes/Salt import map.md", "nothing\n");
+        root.write("Notes/Beta.md", "a simple line\n");
+        root.write("Notes/Gamma.md", "the sim card\n");
+        root.write("Notes/Similar work.md", "nothing\n");
+        root.write("Notes/New sim.md", "nothing\n");
+        // Loose in the title and a whole word in the text: the text counts.
+        root.write("Notes/Slim fit.md", "sim again\n");
+        let hits = search_notes(&root.0, "sim", 10);
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["New sim", "Similar work", "Gamma", "Slim fit", "Beta", "Salt import map"]);
+        assert_eq!(hits[3].snippet.as_deref(), Some("sim again"));
+    }
+
+    #[test]
+    fn f7_dates() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid");
+        let christmas_eve = d(2026, 12, 24);
+        for q in ["jan 5", "5 jan", "january 5", "Jan 5 2027", "2027-01-05"] {
+            assert_eq!(parse_day_query(q, christmas_eve), Some(d(2027, 1, 5)), "{q:?}");
+        }
+        assert_eq!(parse_day_query("dec 28", d(2027, 1, 3)), Some(d(2026, 12, 28)));
+        for q in ["jan 2027", "dec 2026", "0027-01-05", "5 jan 27", "jan 5 1899"] {
+            assert_eq!(parse_day_query(q, christmas_eve), None, "{q:?}");
+        }
+        assert_eq!(parse_day_query("jan 5 1900", christmas_eve), Some(d(1900, 1, 5)));
+        // Only years that have the day are looked at.
+        assert_eq!(parse_day_query("feb 29", d(2026, 6, 1)), None);
+        assert_eq!(parse_day_query("feb 29", d(2027, 6, 1)), Some(d(2028, 2, 29)));
+    }
+
+    #[test]
+    fn a_cut_search_still_counts_every_match() {
+        let root = ScratchRoot::new("search-total");
+        for i in 0..15 {
+            root.write(&format!("Notes/Acme {i:02}.md"), "acme again\n");
+            root.write(&format!("Notes/Call {i:02}.md"), "rang acme\n");
+        }
+        root.write("Notes/Active members.md", "nothing\n");
+        root.write("Notes/Other.md", "nothing\n");
+        let scan = VaultScan::new(&root.0);
+        let found = search_counted(&scan, "acme", 20);
+        assert_eq!((found.hits.len(), found.total), (20, 31));
+        // Room for all: each note once, by its best match.
+        let found = search_counted(&scan, "acme", 100);
+        assert_eq!((found.hits.len(), found.total), (31, 31));
+        assert_eq!(found.hits.last().map(|h| h.name.as_str()), Some("Active members"));
+        assert_eq!(search_counted(&scan, "acme", 0).total, 31);
+        assert_eq!(search_counted(&scan, " ", 20).total, 0);
+    }
+
+    #[test]
+    fn a_single_place_goes_to_the_best_match() {
+        let root = ScratchRoot::new("search-one");
+        root.write("Notes/Alpha.md", "nothing\n");
+        root.write("Notes/Beta.md", "see alpha\n");
+        assert_eq!(search_notes(&root.0, "alpha", 1)[0].name, "Alpha");
+    }
+
+    #[test]
+    fn a_title_search_never_looks_at_the_text() {
+        let root = ScratchRoot::new("search-titles");
+        root.write("Notes/Kairn plan.md", "nothing\n");
+        root.write("Notes/Planning.md", "nothing\n");
+        root.write("Notes/Paul and Anna.md", "nothing\n");
+        root.write("Notes/Money.md", "the plan\n");
+        root.write("Calendar/20260805.md", "* plan\n");
+        let names = |limit| -> Vec<String> {
+            search_titles(&root.0, "plan", limit).into_iter().map(|h| h.name).collect()
+        };
+        assert_eq!(names(4), ["Kairn plan", "Planning", "Paul and Anna"]);
+        assert_eq!(names(1), ["Kairn plan"]);
+        assert!(search_titles(&root.0, " ", 4).is_empty());
+    }
+
+    #[test]
+    fn a_match_is_found_by_whole_word_first() {
+        let at = |text: &str, query: &str| {
+            find_match(text, query).map(|m| (text[m.range].to_string(), m.whole_word))
+        };
+        assert_eq!(at("a similar SIM card", "sim"), Some(("SIM".into(), true)));
+        assert_eq!(at("a similar card", "sim"), Some(("sim".into(), false)));
+        assert_eq!(at("sim_test", "sim"), Some(("sim".into(), true)));
+        // A query that starts or ends with a mark brings its own edge.
+        assert_eq!(at("C++17", "c++"), Some(("C++".into(), true)));
+        assert_eq!(at("Le CAFÉ noir", "café"), Some(("CAFÉ".into(), true)));
+        assert_eq!(at("ΟΔΟΣ", "οδος"), Some(("ΟΔΟΣ".into(), true)));
+        // A letter that is longer in lower case keeps the place right.
+        assert_eq!(at("İİ été", "été"), Some(("été".into(), true)));
+        assert_eq!(at("abc", "x"), None);
+        assert_eq!(at("abc", ""), None);
     }
 }

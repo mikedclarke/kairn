@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::vault::{SearchHit, contains_insensitive, fuzzy_score};
+use crate::vault::{SearchHit, rank_file, rank_title, take_ranked};
 
 /// How a library file renders: the full markdown editor, monospace text
 /// editing, an inline image view, or a metadata card with open/reveal
@@ -362,71 +362,33 @@ pub fn move_library_path(path: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
 /// and data dumps that would drown the search in reads.
 const BODY_SEARCH_CAP: u64 = 1_000_000;
 
-/// Search library roots the way the switcher searches the vault: fuzzy
-/// filename matches first (best score wins), then one substring body match
-/// per markdown file, capped at `limit`. Results carry no dates — library
-/// files are documents, not days.
+/// Search library roots the way [`crate::search_notes`] searches the vault:
+/// the same order and the same places kept for text matches, over file names
+/// (extension included) and the text of markdown files, capped at `limit`.
+/// Results carry no dates — library files are documents, not days.
 pub fn search_library(roots: &[PathBuf], query: &str, limit: usize) -> Vec<SearchHit> {
-    let trimmed = query.trim();
-    let q = trimmed.to_lowercase();
-    if q.is_empty() || limit == 0 {
+    let query = query.trim();
+    if query.is_empty() || limit == 0 {
         return Vec::new();
     }
     let mut files = Vec::new();
     for root in roots {
         library_files(root, &mut files);
     }
-    let mut titled: Vec<(i64, SearchHit)> = files
-        .iter()
-        .filter_map(|(path, _)| {
-            let name = path.file_name().and_then(|n| n.to_str())?;
-            let score = fuzzy_score(trimmed, name)?;
-            Some((score, SearchHit {
-                path: path.clone(),
-                date: None,
-                name: name.to_string(),
-                snippet: None,
-            }))
+    let found = files
+        .into_iter()
+        .filter_map(|(path, kind)| {
+            let name = path.file_name().and_then(|n| n.to_str())?.to_string();
+            let title = rank_title(&name, query);
+            let hit = SearchHit { path, date: None, name, snippet: None };
+            rank_file(hit, title, query, |path| {
+                let searched = kind == FileKind::Markdown
+                    && !fs::metadata(path).is_ok_and(|m| m.len() > BODY_SEARCH_CAP);
+                searched.then(|| fs::read_to_string(path).ok()).flatten()
+            })
         })
         .collect();
-    titled.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    let mut out: Vec<SearchHit> =
-        titled.into_iter().take(limit).map(|(_, hit)| hit).collect();
-    if out.len() >= limit {
-        return out;
-    }
-    let title_hits: HashSet<&PathBuf> = out.iter().map(|h| &h.path).collect();
-    let bodies: Vec<&PathBuf> = files
-        .iter()
-        .filter(|(path, kind)| {
-            *kind == FileKind::Markdown && !title_hits.contains(path)
-        })
-        .map(|(path, _)| path)
-        .collect();
-    for path in bodies {
-        if out.len() >= limit {
-            break;
-        }
-        if fs::metadata(path).is_ok_and(|m| m.len() > BODY_SEARCH_CAP) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(path) else { continue };
-        let Some(line) = text.lines().find(|l| contains_insensitive(l, &q)) else {
-            continue;
-        };
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        out.push(SearchHit {
-            path: path.clone(),
-            date: None,
-            name,
-            snippet: Some(line.trim().to_string()),
-        });
-    }
-    out
+    take_ranked(found, limit).hits
 }
 
 #[cfg(test)]
@@ -638,5 +600,18 @@ mod tests {
         assert!(!hits.iter().any(|h| h.path.components().any(|c| c.as_os_str() == "node_modules")));
 
         assert!(search_library(&[root.0.clone()], "  ", 10).is_empty());
+    }
+
+    #[test]
+    fn text_matches_are_not_crowded_out_by_file_names() {
+        let root = ScratchRoot::new("librarycrowded");
+        for i in 0..10 {
+            root.write(&format!("Site review notes {i}.md"), "nothing here\n");
+        }
+        root.write("budget.md", "a museo ticket\nthe seo budget\n");
+        let hits = search_library(std::slice::from_ref(&root.0), "seo", 8);
+        assert_eq!(hits.len(), 8);
+        assert_eq!(hits[0].name, "budget.md");
+        assert_eq!(hits[0].snippet.as_deref(), Some("the seo budget"));
     }
 }

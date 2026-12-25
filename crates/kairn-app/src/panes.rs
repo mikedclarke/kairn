@@ -1,4 +1,4 @@
-use chrono::{Datelike, Days, Local};
+use chrono::{Datelike, Days, Local, NaiveDate};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, ElementId, HighlightStyle, InteractiveElement, IntoElement,
@@ -478,12 +478,7 @@ impl Workspace {
             }
             _ => {
                 let date = self.selected_day;
-                let masthead = format!(
-                    "{}, {} {}",
-                    date.format("%A"),
-                    date.format("%-d"),
-                    date.format("%B")
-                );
+                let masthead = day_heading(date, today);
                 let mut subline = format!("Week {}", date.iso_week().week());
                 // Open tasks from earlier days are still carried into this
                 // one; the count keeps the masthead honest about the load.
@@ -1362,6 +1357,26 @@ fn spans_text(t: &KairnTheme, spans: &[Span]) -> StyledText {
     StyledText::new(text).with_highlights(highlights)
 }
 
+/// A day's heading. The year shows only when it isn't the current one.
+fn day_heading(date: NaiveDate, today: NaiveDate) -> String {
+    let day = date.format("%A, %-d %B");
+    if date.year() == today.year() { day.to_string() } else { format!("{day} {}", date.year()) }
+}
+
 fn spans_el(t: &KairnTheme, spans: &[Span], base_color: gpui::Hsla) -> gpui::Div {
     div().text_color(base_color).child(spans_text(t, spans))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_day_in_another_year_shows_its_year() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let today = d(2026, 12, 24);
+        assert_eq!(day_heading(today, today), "Thursday, 24 December");
+        assert_eq!(day_heading(d(2026, 1, 5), today), "Monday, 5 January");
+        assert_eq!(day_heading(d(2027, 1, 5), today), "Tuesday, 5 January 2027");
+    }
 }

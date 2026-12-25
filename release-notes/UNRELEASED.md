@@ -16,6 +16,11 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 
 <!-- Refinements to existing workflows, reliability, performance, or UX. -->
 
+- Search lists whole words before matches inside longer words.
+- Search results in the switcher show the words around the match.
+- `kairn search` says how many notes matched when it shows only some of them.
+- The day heading shows the year when it is not the current one.
+
 ## Fixed
 
 <!-- Bugs that no longer happen. -->
@@ -44,3 +49,7 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 - A note that another program is writing at that moment is tried again before an error is shown.
 - A link in a note that is not a web or mail address asks before it opens.
 - Quitting no longer types Return and Ctrl+D into open terminals.
+- Search finds a word inside notes however many titles match it.
+- A date typed without a year means the nearest one, so "jan 5" in December is next month.
+- A month and a year, such as "jan 2027", is no longer taken for a day in the year 27.
+- Pressing Enter quickly in the switcher opens what you typed, not an earlier result.

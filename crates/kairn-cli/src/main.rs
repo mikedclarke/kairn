@@ -11,7 +11,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use kairn_core::{
     ActivityEntry, Mention, SearchHit, TaskQuery, TaskRef, WikiTarget, daily_file,
     done_tasks_in_vault, fuzzy_score, log_activity, mentions_of, open_tasks_in_vault,
-    resolve_wiki_target, search_notes, settings::Settings, toggle_task_on_disk, vault, write,
+    resolve_wiki_target, settings::Settings, toggle_task_on_disk, vault, write,
 };
 use serde_json::json;
 
@@ -129,7 +129,8 @@ ticked recently.")]
         /// List done ([x]) tasks instead of open ones
         #[arg(long, action = ArgAction::SetTrue)]
         done: bool,
-        /// Only tasks due on or after this day: today, 2026-08-01, "aug 1"
+        /// Only tasks due on or after this day: today, 2026-08-01, or "aug 1".
+        /// A day with no year means the nearest one, past or future
         #[arg(long, value_name = "WHEN")]
         since: Option<String>,
     },
@@ -142,7 +143,9 @@ picks another day.")]
     Add {
         /// The task text, quoted
         text: String,
-        /// Day to add to: today, tomorrow, 2026-08-12, or \"aug 12\"
+        /// Day to add to: today, tomorrow, 2026-08-12, or "aug 12". A day with
+        /// no year means the nearest one: "jan 5" typed in December is next
+        /// month, not last January
         #[arg(long, value_name = "WHEN", default_value = "today")]
         date: String,
         /// Section to add into (e.g. \"Todays Tasks\"); default end of note
@@ -297,10 +300,12 @@ An interrupted carry resumes with the same --to and --section. Its saved
 transfer plan prevents duplicate appends. If a file changed meanwhile,
 carry stops for review and keeps the plan in .kairn/local/carry.json.")]
     Carry {
-        /// Day the tasks land on: today, tomorrow, or 2026-08-12
+        /// Day the tasks land on: today, tomorrow, 2026-08-12, or "aug 12".
+        /// A day with no year means the nearest one, past or future
         #[arg(long, value_name = "WHEN", default_value = "today")]
         to: String,
-        /// Oldest due date to carry (default: 14 days back)
+        /// Oldest due date to carry: 2026-08-12 or "aug 12" (default: 14 days
+        /// back). A day with no year means the nearest one, past or future
         #[arg(long, value_name = "WHEN")]
         from: Option<String>,
         /// Section of the destination note to append into
@@ -313,9 +318,23 @@ carry stops for review and keeps the plan in .kairn/local/carry.json.")]
 
     /// Search every note
     #[command(long_about = "\
-Search all notes: fuzzy title matches first (typing `kprd` finds
-`kairn-prd`), then notes whose body contains QUERY as a plain substring,
-with one matching line shown per note. Case-insensitive.")]
+Search all notes for QUERY, ignoring case. Several words are looked for
+together, as one phrase. Each note is listed once, in this order:
+
+  1. the title contains QUERY as a whole word
+  2. the title contains QUERY inside a longer word
+  3. the text contains QUERY as a whole word
+  4. the text contains QUERY inside a longer word
+  5. the title only has the letters of QUERY in order, with others between
+     them (`kprd` finds `kairn-prd`)
+
+A title match prints as `TITLE`, a text match as `TITLE: LINE` with one
+matching line. At least half the results are text matches when that many
+notes have one, so titles never fill the whole list.
+
+When more notes match than --limit allows, a line such as `20 of 89 shown`
+goes to stderr. With --json, `count` is how many are listed and `total` is
+how many match.")]
     Search {
         /// What to look for
         query: String,
@@ -477,7 +496,8 @@ fn notes_root(flag: Option<&Path>) -> Result<PathBuf, Failure> {
 }
 
 /// `--date` values: `today`, `tomorrow`, `yesterday`, ISO `2026-08-12`, or
-/// a human day like `aug 12` (this year when no year is given).
+/// a human day like `aug 12` (the nearest one to today when no year is given,
+/// whether that is last year, this year, or next year).
 fn parse_when(when: &str) -> Result<NaiveDate, Failure> {
     let today = Local::now().date_naive();
     match when.trim().to_lowercase().as_str() {
@@ -547,11 +567,8 @@ fn resolve_target(root: &Path, arg: &str) -> Result<Target, Failure> {
 /// Exit 3 for a NOTE argument that names no note, with close titles.
 fn missing_note(root: &Path, arg: &str) -> Failure {
     let failure = Failure::new(EXIT_NOT_FOUND, format!("no note called {arg:?}"));
-    let near: Vec<String> = search_notes(root, arg, 4)
-        .into_iter()
-        .filter(|hit| hit.snippet.is_none())
-        .map(|hit| hit.name)
-        .collect();
+    let near: Vec<String> =
+        vault::search_titles(root, arg, 4).into_iter().map(|hit| hit.name).collect();
     if near.is_empty() {
         failure
     } else {
@@ -1233,10 +1250,12 @@ fn cmd_done(root: &Path, needle: &str, actor: &str, json: bool) -> Result<(), Fa
 }
 
 fn cmd_search(root: &Path, query: &str, limit: usize, json: bool) -> Result<(), Failure> {
-    let hits = search_notes(root, query, limit);
+    let vault::SearchResults { hits, total } =
+        vault::search_counted(&vault::VaultScan::new(root), query, limit);
     if json {
         let body = json!({
             "count": hits.len(),
+            "total": total,
             "hits": hits.iter().map(|hit: &SearchHit| json!({
                 "name": hit.name,
                 "file": rel(root, &hit.path),
@@ -1252,8 +1271,10 @@ fn cmd_search(root: &Path, query: &str, limit: usize, json: bool) -> Result<(), 
                 None => println!("{}", hit.name),
             }
         }
-        if hits.is_empty() {
+        if total == 0 {
             eprintln!("kairn: nothing found for {query:?}");
+        } else if hits.len() < total {
+            eprintln!("kairn: {} of {total} shown", hits.len());
         }
     }
     Ok(())
