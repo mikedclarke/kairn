@@ -11,6 +11,7 @@ use gpui::{
 use gpui_component::{Root, WindowExt as _};
 use kairn_core as notes;
 
+use crate::history::{UndoTarget, undo_target};
 use crate::overlays::Overlay;
 use crate::session::{Session, SessionKind, spawn};
 use crate::theme::{self, KairnTheme, KairnThemeExt, Mode};
@@ -124,7 +125,7 @@ pub(crate) const HOLD_MENU_CAP: usize = 16;
 
 pub struct Workspace {
     pub settings: Settings,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     pub(crate) overlay_focus: FocusHandle,
     pub layout: LayoutMode,
     pub(crate) sidebar_open: bool,
@@ -756,33 +757,43 @@ impl Workspace {
         }
     }
 
-    /// The undo chord, owned here rather than by the editor: whichever
-    /// changed the vault most recently is what gets taken back, a buffer
+    /// Whether the active terminal has the keyboard: the undo chords are then
+    /// taken and dropped, never applied to a note the user is not typing in
+    /// nor passed on to the running program.
+    fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.sessions
+            .get(self.active_session)
+            .is_some_and(|session| session.view.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// The undo chord, owned here rather than by the editor: whichever the
+    /// user did most recently is what gets taken back, a buffer
     /// step (typing, an in-note reorder) or a structural op (a block moved
     /// to another day, a timeline retime). Text inputs bind their own undo
     /// in a deeper context and never reach this.
     fn on_undo(&mut self, _: &EditorUndo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_view.is_some() {
+        if self.settings_view.is_some() || self.terminal_has_focus(window, cx) {
             return;
         }
-        let buffer_ms = self.note_editor.as_ref().and_then(|e| e.read(cx).last_undo_ms());
-        let vault_ms = self.vault_history.last_undo_ms();
-        let structural = match (buffer_ms, vault_ms) {
-            (Some(b), Some(v)) => v > b,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if structural {
-            self.vault_undo(window, cx);
-        } else if let Some(editor) = &self.note_editor {
-            editor.update(cx, |ed, cx| ed.undo(cx));
+        let (buffer_ms, forgotten_ms) = self.note_editor.as_ref().map_or((None, None), |e| {
+            let editor = e.read(cx);
+            (editor.last_undo_ms(), editor.forgotten_undo_ms())
+        });
+        match undo_target(buffer_ms, forgotten_ms, self.vault_history.last_undo_ms()) {
+            UndoTarget::Vault => self.vault_undo(window, cx),
+            UndoTarget::Note => {
+                if let Some(editor) = &self.note_editor {
+                    editor.update(cx, |ed, cx| ed.undo(cx));
+                }
+            }
+            UndoTarget::Nothing => {}
         }
     }
 
     /// Redo mirrors undo: steps were undone newest-first across both
     /// histories, so they re-apply oldest-first.
     fn on_redo(&mut self, _: &EditorRedo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_view.is_some() {
+        if self.settings_view.is_some() || self.terminal_has_focus(window, cx) {
             return;
         }
         let buffer_ms = self.note_editor.as_ref().and_then(|e| e.read(cx).last_redo_ms());

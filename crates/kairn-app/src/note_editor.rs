@@ -100,6 +100,9 @@ pub struct NoteEditor {
     /// The fixed end of the selection; the cursor is the moving end. Equal
     /// offsets mean no selection.
     selection_anchor: Option<usize>,
+    /// The selection a triple-click made, line break included, until the
+    /// caret or the selection changes: typing over it keeps the break.
+    whole_line: Option<Range<usize>>,
     /// A mouse drag-select is in progress (mouse down through mouse up).
     selecting: bool,
     /// An in-flight drag that started on a line's handle or glyph: released
@@ -354,6 +357,16 @@ fn next_word_boundary(text: &str, offset: usize) -> usize {
     i
 }
 
+/// What typing replaces of a selection: all of it, except that a line
+/// selected whole keeps its line break, so the next line stays its own.
+fn typed_over(text: &str, selection: Range<usize>, whole_line: bool) -> Range<usize> {
+    if whole_line && text.get(selection.clone()).is_some_and(|s| s.ends_with('\n')) {
+        selection.start..selection.end - 1
+    } else {
+        selection
+    }
+}
+
 impl NoteEditor {
     /// `text` is the document as read from disk; `seed` is content rendered
     /// over a blank day (the daily template), kept out of the disk baseline
@@ -373,6 +386,7 @@ impl NoteEditor {
             crlf,
             cursor: 0,
             selection_anchor: None,
+            whole_line: None,
             selecting: false,
             line_drag: None,
             hovered_line: None,
@@ -411,9 +425,11 @@ impl NoteEditor {
     }
 
     fn apply_document_change(&mut self, change: notes::DocumentChange, cx: &mut Context<Self>) {
-        self.cursor = change.cursor;
         if change.text_changed {
+            self.carry_offsets(&change.positions);
             self.drop_stale_offsets();
+        } else {
+            self.cursor = change.cursor;
         }
         if let Some(copy) = change.conflict_copy {
             cx.emit(NoteEditorEvent::ConflictSaved(copy));
@@ -465,10 +481,26 @@ impl NoteEditor {
         cx.notify();
     }
 
-    /// An external change shifted the text under us: any selection or
-    /// in-flight line drag holds stale byte offsets, so let go of them.
+    /// The text around the caret changed without the user typing there: move
+    /// the caret, the selection and a half-typed accent with their own text.
+    fn carry_offsets(&mut self, positions: &notes::PositionMap) {
+        let selection = self.selection();
+        let whole_line = selection.is_some() && self.whole_line == selection;
+        // The later end of a selection stays with the text it closes, so a
+        // line landing right under a selected one is not taken in.
+        let end = selection.map(|sel| sel.end);
+        for at in std::iter::once(&mut self.cursor).chain(&mut self.selection_anchor) {
+            *at = if Some(*at) == end { positions.map_end(*at) } else { positions.map(*at) };
+        }
+        self.whole_line = self.selection().filter(|_| whole_line);
+        self.ime_marked = self.ime_marked.take().and_then(|marked| positions.map_range(&marked));
+    }
+
+    /// An external change shifted the text under us: an in-flight line drag
+    /// and the hover marks hold stale byte offsets, so let go of them. A
+    /// drag-select ends too, keeping what it had selected: until the next
+    /// frame the layout it reads positions from is the old text's.
     fn drop_stale_offsets(&mut self) {
-        self.selection_anchor = None;
         self.selecting = false;
         self.line_drag = None;
         self.hovered_line = None;
@@ -509,6 +541,7 @@ impl NoteEditor {
     /// not yank the viewport to wherever the caret happens to sit.
     fn after_edit_inner(&mut self, follow: bool, cx: &mut Context<Self>) {
         self.selection_anchor = None;
+        self.whole_line = None;
         self.hovered_link = None;
         self.reset_blink(cx);
         if follow {
@@ -519,6 +552,7 @@ impl NoteEditor {
     }
 
     fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
+        self.whole_line = None;
         self.buffer.break_undo_group();
         self.reset_blink(cx);
         self.follow_cursor.set(true);
@@ -641,6 +675,17 @@ impl NoteEditor {
         (anchor != self.cursor).then(|| anchor.min(self.cursor)..anchor.max(self.cursor))
     }
 
+    /// The range that typing, Enter, a paste or an accent replaces.
+    fn replaced_range(&self) -> Range<usize> {
+        match self.selection() {
+            Some(sel) => {
+                let whole_line = self.whole_line.as_ref() == Some(&sel);
+                typed_over(self.text(), sel, whole_line)
+            }
+            None => self.cursor..self.cursor,
+        }
+    }
+
     /// Move the cursor; `extend` keeps (or starts) a selection from the
     /// current position, plain movement drops any selection.
     fn move_cursor_to(&mut self, target: usize, extend: bool, cx: &mut Context<Self>) {
@@ -706,7 +751,15 @@ impl NoteEditor {
     // --- actions -----------------------------------------------------------
 
     fn on_enter(&mut self, _: &EditorEnter, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_selection();
+        if self.selection().is_some() {
+            let range = self.replaced_range();
+            let start = range.start;
+            self.buffer.break_undo_group();
+            self.buffer.edit(range, "", self.cursor, now_ms());
+            self.buffer.break_undo_group();
+            self.cursor = start;
+            self.selection_anchor = None;
+        }
         self.cursor = self.buffer.split_line(self.cursor, now_ms());
         self.after_edit(cx);
     }
@@ -1043,15 +1096,8 @@ impl NoteEditor {
         self.buffer.last_redo_ms()
     }
 
-    /// Forget a merge-absorption undo record (merge groups carry timestamp
-    /// 0) sitting on top of the stack. Called after a vault-level undo or
-    /// redo rewrote this note's file: the vault history owns that change,
-    /// and a buffer undo re-reverting the absorbed merge would strand the
-    /// text the vault op just placed.
-    pub fn drop_merge_undo(&mut self) {
-        if self.buffer.last_undo_ms() == Some(0) {
-            self.buffer.drop_last_undo();
-        }
+    pub fn forgotten_undo_ms(&self) -> Option<u64> {
+        self.buffer.forgotten_undo_ms()
     }
 
     fn on_paste(&mut self, _: &EditorPaste, _: &mut Window, cx: &mut Context<Self>) {
@@ -1063,7 +1109,7 @@ impl NoteEditor {
             return;
         };
         let text = text.replace("\r\n", "\n");
-        let range = self.selection().unwrap_or(self.cursor..self.cursor);
+        let range = self.replaced_range();
         self.buffer.break_undo_group();
         self.cursor = self.buffer.edit(range, &text, self.cursor, now_ms());
         self.buffer.break_undo_group();
@@ -1327,6 +1373,7 @@ impl NoteEditor {
                         self.cursor = (line.end + 1).min(self.text().len());
                         self.selecting = true;
                         self.after_cursor_move(cx);
+                        self.whole_line = self.selection();
                     }
                     _ if event.modifiers.shift => {
                         self.selecting = true;
@@ -1399,6 +1446,7 @@ impl NoteEditor {
             && offset != self.cursor
         {
             self.selection_anchor.get_or_insert(self.cursor);
+            self.whole_line = None;
             self.cursor = offset;
             self.follow_cursor.set(true);
             cx.notify();
@@ -1429,7 +1477,7 @@ impl NoteEditor {
                 window.focus(&self.focus_handle);
                 let new_start =
                     self.buffer.move_blocks(&drag.ranges, target, self.cursor, now_ms());
-                self.cursor = new_start;
+                self.cursor = self.snap_to_content(new_start);
                 self.after_edit(cx);
             } else {
                 // Released outside the editor: the workspace decides whether
@@ -1569,8 +1617,12 @@ impl NoteEditor {
     fn toggle_task_in(&mut self, raw_range: Range<usize>, cx: &mut Context<Self>) {
         let line = self.text()[raw_range.clone()].to_string();
         let Some(toggled) = notes::toggle_task_line(&line) else { return };
+        let before = self.text().to_string();
         self.buffer.edit(raw_range, &toggled, self.cursor, now_ms());
+        let selection = (self.selection_anchor, self.whole_line.take());
         self.after_edit_inner(false, cx);
+        (self.selection_anchor, self.whole_line) = selection;
+        self.carry_offsets(&notes::PositionMap::between(&before, self.text()));
     }
 
     /// The in-flight line drag, once it has actually moved: the first
@@ -1647,7 +1699,8 @@ impl NoteEditor {
         target: usize,
         cx: &mut Context<Self>,
     ) {
-        self.cursor = self.buffer.move_blocks(ranges, target, self.cursor, now_ms());
+        let new_start = self.buffer.move_blocks(ranges, target, self.cursor, now_ms());
+        self.cursor = self.snap_to_content(new_start);
         self.after_edit(cx);
     }
 
@@ -2099,8 +2152,7 @@ impl gpui::EntityInputHandler for NoteEditor {
         let range = range_utf16
             .map(|r| self.range_from_utf16(&r))
             .or(self.ime_marked.clone())
-            .or_else(|| self.selection())
-            .unwrap_or(self.cursor..self.cursor);
+            .unwrap_or_else(|| self.replaced_range());
         self.cursor = self.buffer.edit(range, new_text, self.cursor, now_ms());
         self.ime_marked = None;
         self.after_edit(cx);
@@ -2117,8 +2169,7 @@ impl gpui::EntityInputHandler for NoteEditor {
         let range = range_utf16
             .map(|r| self.range_from_utf16(&r))
             .or(self.ime_marked.clone())
-            .or_else(|| self.selection())
-            .unwrap_or(self.cursor..self.cursor);
+            .unwrap_or_else(|| self.replaced_range());
         let start = range.start;
         self.cursor = self.buffer.edit(range, new_text, self.cursor, now_ms());
         if new_text.is_empty() {
@@ -2564,6 +2615,138 @@ mod tests {
             assert!(editor.text().contains("typed\n"));
             assert!(editor.text().contains("external\n"));
         });
+    }
+
+    fn open(
+        cx: &mut gpui::TestAppContext,
+        text: &str,
+    ) -> (tempfile::TempDir, gpui::Entity<super::NoteEditor>) {
+        use gpui::AppContext as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Example.md");
+        std::fs::write(&path, text).unwrap();
+        let editor = cx.new(|cx| super::NoteEditor::new(path, text, None, cx));
+        editor.update(cx, |ed, _| {
+            ed.lifecycle = super::notes::DocumentLifecycle::new(directory.path().join("recovery"));
+        });
+        (directory, editor)
+    }
+
+    fn select(ed: &mut super::NoteEditor, words: &str) {
+        let start = ed.text().find(words).unwrap();
+        ed.selection_anchor = Some(start);
+        ed.cursor = start + words.len();
+    }
+
+    fn selected(ed: &super::NoteEditor) -> Option<&str> {
+        ed.selection().map(|sel| &ed.text()[sel])
+    }
+
+    #[gpui::test]
+    fn ticking_a_task_above_keeps_the_caret_and_selection_on_their_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The tick makes the line longer, under a caret after a wide character.
+        let (_dir, editor) = open(cx, "* first\nIt costs £200");
+        editor.update(cx, |ed, cx| {
+            ed.cursor = ed.text().len();
+            ed.toggle_task_in(0..7, cx);
+            assert_eq!(ed.text(), "* [x] first\nIt costs £200");
+            assert!(ed.text().is_char_boundary(ed.cursor));
+            assert_eq!(ed.cursor, ed.text().len());
+        });
+        // Reopening a stamped task makes it shorter.
+        let (_dir, editor) = open(cx, "* [x] t @done(2026-08-06 21:14)\nend");
+        editor.update(cx, |ed, cx| {
+            ed.cursor = ed.text().len();
+            let line = ed.line_range_at(0);
+            ed.toggle_task_in(line, cx);
+            assert_eq!(ed.text(), "* [ ] t\nend");
+            assert_eq!(ed.cursor, ed.text().len());
+        });
+        let (_dir, editor) = open(cx, "* first\nsome words here\n");
+        editor.update(cx, |ed, cx| {
+            select(ed, "words");
+            ed.toggle_task_in(0..7, cx);
+            assert_eq!(selected(ed), Some("words"));
+        });
+        // On the ticked line itself, and above it.
+        let (_dir, editor) = open(cx, "above\n* first\n");
+        editor.update(cx, |ed, cx| {
+            ed.cursor = ed.text().find("rst").unwrap();
+            ed.toggle_task_in(6..13, cx);
+            assert_eq!(&ed.text()[ed.cursor..], "rst\n");
+            ed.cursor = 3;
+            let line = ed.line_range_at(6);
+            ed.toggle_task_in(line, cx);
+            assert_eq!(ed.cursor, 3);
+        });
+    }
+
+    #[gpui::test]
+    fn a_moved_line_takes_the_caret_to_its_text(cx: &mut gpui::TestAppContext) {
+        let (_dir, editor) = open(cx, "* one\n* two\n* three\n");
+        editor.update(cx, |ed, cx| {
+            ed.move_blocks_to(&[12..19], 0, cx);
+            assert_eq!(ed.text(), "* three\n* one\n* two\n");
+            assert_eq!(ed.cursor, 2);
+        });
+    }
+
+    #[gpui::test]
+    fn an_outside_line_above_keeps_the_same_words_selected(cx: &mut gpui::TestAppContext) {
+        let (_dir, editor) = open(cx, "a\nsome words here\n");
+        editor.update(cx, |ed, cx| {
+            select(ed, "words");
+            assert!(ed.reconcile_from_disk("new\na\nsome words here\n", cx));
+            assert_eq!(selected(ed), Some("words"));
+            assert!(!ed.follow_cursor.get(), "an outside change never scrolls the note");
+            // A half-typed accent keeps its place as well.
+            let at = ed.text().find("here").unwrap();
+            ed.ime_marked = Some(at..at + 4);
+            assert!(ed.reconcile_from_disk("newer\nnew\na\nsome words here\n", cx));
+            assert_eq!(ed.ime_marked.clone().map(|r| &ed.text()[r]), Some("here"));
+            // Once its text is gone there is nothing left to compose over.
+            assert!(ed.reconcile_from_disk("newer\nnew\na\n", cx));
+            assert_eq!(ed.ime_marked, None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_selected_line_never_takes_in_an_outside_line(cx: &mut gpui::TestAppContext) {
+        for backwards in [false, true] {
+            let (_dir, editor) = open(cx, "* one\n* two\n");
+            editor.update(cx, |ed, cx| {
+                select(ed, "* one\n");
+                if backwards {
+                    ed.selection_anchor = Some(ed.cursor);
+                    ed.cursor = 0;
+                }
+                ed.whole_line = ed.selection();
+                assert!(ed.reconcile_from_disk("* one\n* agent\n* two\n", cx));
+                assert_eq!(selected(ed), Some("* one\n"));
+                assert_eq!(ed.replaced_range(), 0..5);
+                // Ticked, it is still the whole line.
+                ed.toggle_task_in(0..5, cx);
+                assert_eq!(selected(ed), Some("* [x] one\n"));
+                assert_eq!(ed.replaced_range(), 0..9);
+                // Selected again by hand, it is replaced with its break.
+                ed.move_cursor_to(0, false, cx);
+                select(ed, "* [x] one\n");
+                assert_eq!(ed.replaced_range(), 0..10);
+            });
+        }
+    }
+
+    #[test]
+    fn typing_over_a_whole_line_keeps_its_line_break() {
+        use super::typed_over;
+        let text = "* one\n\n* two";
+        assert_eq!(typed_over(text, 0..6, true), 0..5);
+        assert_eq!(typed_over(text, 6..7, true), 6..6, "a blank line");
+        assert_eq!(typed_over(text, 7..12, true), 7..12, "a last line has no break");
+        // The same range selected any other way is replaced whole.
+        assert_eq!(typed_over(text, 0..6, false), 0..6);
     }
 
     #[test]

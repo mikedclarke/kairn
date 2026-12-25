@@ -6,8 +6,8 @@
 //! instead of guessing.
 //!
 //! The undo chord is owned by the workspace, which orders these ops against
-//! the note buffer's own undo steps by timestamp: whichever changed the
-//! vault most recently is what Cmd+Z takes back.
+//! the note buffer's own undo steps by timestamp: whichever the user did
+//! most recently is what Cmd+Z takes back.
 
 use std::path::PathBuf;
 
@@ -64,6 +64,34 @@ impl VaultOp {
     }
 }
 
+/// Which history the undo chord takes its next step from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UndoTarget {
+    /// The open note's own steps.
+    Note,
+    /// The drags and moves in [`VaultHistory`].
+    Vault,
+    Nothing,
+}
+
+/// Take the newest step back, given the times of the note's newest step, of
+/// the newest step the note had to forget, and of the newest drag. A drag
+/// counts only when it is newer than both of the note's: reaching past a
+/// forgotten step would take back older work in place of the newest.
+pub(crate) fn undo_target(
+    buffer_ms: Option<u64>,
+    forgotten_ms: Option<u64>,
+    vault_ms: Option<u64>,
+) -> UndoTarget {
+    if vault_ms > buffer_ms.max(forgotten_ms) {
+        UndoTarget::Vault
+    } else if buffer_ms.is_some() {
+        UndoTarget::Note
+    } else {
+        UndoTarget::Nothing
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct VaultHistory {
     undo: Vec<VaultOp>,
@@ -102,5 +130,39 @@ impl VaultHistory {
     /// An op that was just re-applied moves back to the undo side.
     pub fn push_redone(&mut self, op: VaultOp) {
         self.undo.push(op);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UndoTarget, undo_target};
+
+    #[test]
+    fn undo_takes_the_newest_work_and_never_reaches_past_a_forgotten_step() {
+        use UndoTarget::{Note, Nothing, Vault};
+        for (buffer, forgotten, vault, expected) in [
+            (None, None, None, Nothing),
+            (Some(1000), None, None, Note),
+            (None, None, Some(1000), Vault),
+            (Some(1000), None, Some(2000), Vault),
+            (Some(2000), None, Some(1000), Note),
+            // Typing after a drag, then an agent's write, which leaves no
+            // step of its own: the typing goes back, not the drag.
+            (Some(9000), None, Some(1000), Note),
+            // No steps left, an old drag, a newer forgotten step.
+            (None, Some(2000), Some(1000), Nothing),
+            (Some(500), Some(2000), Some(1000), Note),
+            // A drag newer than whatever was forgotten still goes back.
+            (None, Some(2000), Some(3000), Vault),
+            (Some(1000), Some(2000), Some(3000), Vault),
+            (Some(2000), Some(1000), None, Note),
+            (None, Some(1000), None, Nothing),
+        ] {
+            assert_eq!(
+                undo_target(buffer, forgotten, vault),
+                expected,
+                "note {buffer:?}, forgotten {forgotten:?}, drag {vault:?}"
+            );
+        }
     }
 }

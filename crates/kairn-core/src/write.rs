@@ -583,6 +583,16 @@ pub fn insert_block_at_line(path: &Path, line_idx: usize, block: &str) -> io::Re
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    let (out, idx) = insert_block_in_text(&text, line_idx, block);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    atomic_write(path, &out)?;
+    Ok(idx)
+}
+
+/// The text half of [`insert_block_at_line`].
+fn insert_block_in_text(text: &str, line_idx: usize, block: &str) -> (String, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let idx = line_idx.min(lines.len());
     let crlf = text.contains("\r\n");
@@ -606,11 +616,7 @@ pub fn insert_block_at_line(path: &Path, line_idx: usize, block: &str) -> io::Re
             out.pop();
         }
     }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    atomic_write(path, &out)?;
-    Ok(idx)
+    (out, idx)
 }
 
 /// Remove `block`'s lines from the note: the contiguous run of lines
@@ -622,18 +628,25 @@ pub fn insert_block_at_line(path: &Path, line_idx: usize, block: &str) -> io::Re
 pub fn remove_block_lines(path: &Path, block: &str) -> io::Result<Option<usize>> {
     let _lock = NoteLock::acquire(path)?;
     let text = fs::read_to_string(path)?;
+    let Some((out, idx)) = remove_block_in_text(&text, block) else {
+        return Ok(None);
+    };
+    atomic_write(path, &out)?;
+    Ok(Some(idx))
+}
+
+/// The text half of [`remove_block_lines`].
+fn remove_block_in_text(text: &str, block: &str) -> Option<(String, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let block_lines: Vec<&str> = block.lines().collect();
     if block_lines.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut starts = lines.windows(block_lines.len()).enumerate()
         .filter_map(|(i, window)| (window == block_lines).then_some(i));
-    let Some(idx) = starts.next() else {
-        return Ok(None);
-    };
+    let idx = starts.next()?;
     if starts.next().is_some() {
-        return Ok(None);
+        return None;
     }
     let crlf = text.contains("\r\n");
     let ending = if crlf { "\r\n" } else { "\n" };
@@ -650,8 +663,81 @@ pub fn remove_block_lines(path: &Path, block: &str) -> io::Result<Option<usize>>
             out.pop();
         }
     }
-    atomic_write(path, &out)?;
-    Ok(Some(idx))
+    Some((out, idx))
+}
+
+/// Move `block` from the note `from` to line `line_idx` of the note `to`
+/// (clamped to its end; created when missing): undoing or redoing a move
+/// between notes. Returns the line the block left and the line it landed on;
+/// `Ok(None)`, with both notes as they were, when `from` does not hold the
+/// block exactly once.
+///
+/// Both notes stay locked throughout, and the block goes in before it comes
+/// out: stopped half way, it is in both notes, never in neither.
+pub fn move_block_between_notes(
+    from: &Path,
+    to: &Path,
+    line_idx: usize,
+    block: &str,
+) -> io::Result<Option<(usize, usize)>> {
+    move_block_with_hook(from, to, line_idx, block, |_| Ok(()))
+}
+
+/// [`move_block_between_notes`], calling `after_write` after each of its two
+/// writes; an error from it stops the move there.
+fn move_block_with_hook(
+    from: &Path,
+    to: &Path,
+    line_idx: usize,
+    block: &str,
+    mut after_write: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<Option<(usize, usize)>> {
+    fn read_optional(lock: &NoteLock) -> io::Result<Option<String>> {
+        match lock.read_text() {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let source = match NoteLock::acquire(from) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let without_block = || -> io::Result<Option<(String, usize)>> {
+        Ok(read_optional(&source)?.and_then(|text| remove_block_in_text(&text, block)))
+    };
+    if without_block()?.is_none() {
+        return Ok(None);
+    }
+    let target = lock_for_create(to)?;
+    let before = read_optional(&target)?;
+    let (with_block, landed) =
+        insert_block_in_text(before.as_deref().unwrap_or(""), line_idx, block);
+    target.write_text(&with_block)?;
+    after_write(0)?;
+
+    // Read again: a writer that ignores the lock can have changed the source
+    // since the check.
+    let removed = without_block().and_then(|rest| match rest {
+        Some((text, left)) => source.write_text(&text).map(|()| Some(left)),
+        None => Ok(None),
+    });
+    if let Ok(Some(left)) = removed {
+        after_write(1)?;
+        return Ok(Some((left, landed)));
+    }
+    let taken_back = match &before {
+        Some(text) => target.write_text(text),
+        None => fs::remove_file(to),
+    };
+    if let Err(e) = taken_back {
+        return Err(io::Error::new(
+            e.kind(),
+            format!("the moved text is now in both {} and {}: {e}", from.display(), to.display()),
+        ));
+    }
+    removed.map(|_| None)
 }
 
 /// A heading reduced to what identifies its section: hashes, NotePlan `==`
@@ -2026,5 +2112,93 @@ mod tests {
         let path = root.write("Notes/Dos.md", "* one\r\n");
         append_line(&path, "* two").expect("io");
         assert_eq!(fs::read_to_string(&path).expect("read"), "* one\r\n* two\r\n");
+    }
+
+    #[test]
+    fn v9_undo_of_a_move_never_leaves_the_block_in_neither_note() {
+        let root = ScratchRoot::new("move-stopped");
+        let block = "* moved task\n\tsub";
+        let home = root.write("Calendar/20261224.md", "a\nb\n");
+        let away = root.write("Calendar/20261225.md", "* moved task\n\tsub\nc\n");
+        let stopped = move_block_with_hook(&away, &home, 1, block, |step| {
+            if step == 0 { Err(io::Error::other("stopped")) } else { Ok(()) }
+        });
+        assert!(stopped.is_err());
+        let in_either =
+            [&home, &away].iter().any(|p| fs::read_to_string(p).unwrap().contains(block));
+        assert!(in_either, "the block is in neither note");
+    }
+
+    #[test]
+    fn v9_insert_first_undo_must_check_the_target_before_it_inserts() {
+        let root = ScratchRoot::new("move-edited");
+        let block = "* moved task";
+        let home = root.write("Calendar/20261224.md", "a\n");
+        for changed in ["* moved task, edited\n", "* moved task\nx\n* moved task\n", "x\n"] {
+            let away = root.write("Calendar/20261225.md", changed);
+            assert_eq!(move_block_between_notes(&away, &home, 0, block).unwrap(), None);
+            assert_eq!(fs::read_to_string(&home).unwrap(), "a\n");
+            assert_eq!(fs::read_to_string(&away).unwrap(), changed);
+        }
+    }
+
+    #[test]
+    fn a_note_that_is_gone_no_longer_holds_the_block() {
+        let root = ScratchRoot::new("move-gone");
+        let home = root.write("Calendar/20261224.md", "a\n");
+        for gone in ["Calendar/20261226.md", "Notes/No such folder/Note.md"] {
+            let gone = root.0.join(gone);
+            assert_eq!(move_block_between_notes(&gone, &home, 0, "* moved").unwrap(), None);
+            assert_eq!(fs::read_to_string(&home).unwrap(), "a\n");
+        }
+    }
+
+    #[test]
+    fn a_block_moves_between_notes_and_back() {
+        let root = ScratchRoot::new("move-round-trip");
+        let block = "* moved\n\tsub";
+        let home = root.write("Calendar/20261224.md", "a\n* moved\n\tsub\nb\n");
+        let away = root.0.join("Calendar/20261225.md");
+        assert_eq!(move_block_between_notes(&home, &away, 7, block).unwrap(), Some((1, 0)));
+        assert_eq!(fs::read_to_string(&home).unwrap(), "a\nb\n");
+        assert_eq!(fs::read_to_string(&away).unwrap(), "* moved\n\tsub\n");
+        assert_eq!(move_block_between_notes(&away, &home, 1, block).unwrap(), Some((0, 1)));
+        assert_eq!(fs::read_to_string(&home).unwrap(), "a\n* moved\n\tsub\nb\n");
+        assert_eq!(fs::read_to_string(&away).unwrap(), "");
+    }
+
+    #[test]
+    fn a_busy_note_stops_a_move_before_anything_is_written() {
+        let root = ScratchRoot::new("move-busy");
+        let home = root.write("Calendar/20261224.md", "a\n");
+        let away = root.write("Calendar/20261225.md", "* moved\n");
+        for busy in [&home, &away] {
+            let lock = NoteLock::acquire(busy).unwrap();
+            let error = move_block_between_notes(&away, &home, 0, "* moved").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            drop(lock);
+            assert_eq!(fs::read_to_string(&home).unwrap(), "a\n");
+            assert_eq!(fs::read_to_string(&away).unwrap(), "* moved\n");
+        }
+    }
+
+    #[test]
+    fn a_refused_removal_takes_the_insert_back() {
+        let root = ScratchRoot::new("move-refused");
+        let away = root.write("Calendar/20261225.md", "* moved\nc\n");
+        let fresh = root.0.join("Calendar/20261226.md");
+        let home = root.write("Calendar/20261224.md", "a\n");
+        for to in [&home, &fresh] {
+            fs::write(&away, "* moved\nc\n").unwrap();
+            // A writer that ignores the lock changes the line between the
+            // two writes.
+            let moved = move_block_with_hook(&away, to, 0, "* moved", |step| {
+                if step == 0 { fs::write(&away, "* moved, edited\nc\n") } else { Ok(()) }
+            });
+            assert_eq!(moved.unwrap(), None);
+            assert_eq!(fs::read_to_string(&away).unwrap(), "* moved, edited\nc\n");
+        }
+        assert_eq!(fs::read_to_string(&home).unwrap(), "a\n");
+        assert!(!fresh.exists());
     }
 }

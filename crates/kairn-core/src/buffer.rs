@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use crate::merge::merge3;
+use crate::merge::{adopt_seeded, lcs_pairs, merge3};
 use crate::parse::{content_start_col, continuation_prefix};
 
 /// Milliseconds within which consecutive typing coalesces into one undo step.
@@ -26,14 +26,43 @@ struct EditOp {
     inserted: String,
 }
 
+impl EditOp {
+    /// Apply the op to `text`; `false`, and nothing changed, when the text it
+    /// replaced is not there.
+    fn apply(&self, text: &mut String) -> bool {
+        swap(text, self.at, &self.removed, &self.inserted)
+    }
+
+    /// Take the op back out of `text`, with the same check.
+    fn revert(&self, text: &mut String) -> bool {
+        swap(text, self.at, &self.inserted, &self.removed)
+    }
+}
+
+/// Replace `old` at byte `at` with `new`, only when `text` holds `old` there.
+fn swap(text: &mut String, at: usize, old: &str, new: &str) -> bool {
+    let range = at..at.saturating_add(old.len());
+    if text.get(range.clone()) != Some(old) {
+        return false;
+    }
+    text.replace_range(range, new);
+    true
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum GroupKind {
     /// A run of plain insertions (typing forward).
     Insert,
     /// A run of plain deletions (backspace or delete).
     Delete,
-    /// Anything else: selection replaces, structural edits, merges. Never
-    /// coalesces.
+    /// Anything else: selection replaces, structural edits. Never coalesces.
     Other,
 }
 
@@ -45,6 +74,35 @@ struct UndoGroup {
     cursor_after: usize,
     last_ms: u64,
     kind: GroupKind,
+    /// Hashes of the whole text before and after the step. A step only runs
+    /// against the text it was recorded on: comparing the text at its own
+    /// place is not enough, since that always matches for a deletion.
+    before: u64,
+    after: u64,
+}
+
+impl UndoGroup {
+    /// The text with this step taken back, `None` when it does not fit.
+    fn reverted(&self, text: &str) -> Option<String> {
+        let mut text = text.to_string();
+        self.ops.iter().rev().all(|op| op.revert(&mut text)).then_some(text)
+    }
+
+    /// The text with this step applied again, `None` when it does not fit.
+    fn reapplied(&self, text: &str) -> Option<String> {
+        let mut text = text.to_string();
+        self.ops.iter().all(|op| op.apply(&mut text)).then_some(text)
+    }
+}
+
+/// What absorbing a disk version did to the text.
+pub struct Reconciled {
+    /// The caller's cursor, moved with its text.
+    pub cursor: usize,
+    /// Local hunks that collided with a disk change.
+    pub conflicts: Vec<String>,
+    /// Where every other position the caller holds has gone.
+    pub positions: PositionMap,
 }
 
 pub struct NoteBuffer {
@@ -57,12 +115,17 @@ pub struct NoteBuffer {
     /// and content arriving on disk replaces the seed instead of merging
     /// with it.
     seeded: bool,
+    /// The seed itself, kept once the user has edited it until the first
+    /// save or the first real content from disk: what tells the user's own
+    /// lines from the placeholder's when the real note arrives late.
+    seed: Option<String>,
     /// Bumped by every change to `text` and by nothing else, so a caller
     /// caching work derived from the text can compare one integer instead
     /// of the document.
     revision: u64,
     undo: Vec<UndoGroup>,
     redo: Vec<UndoGroup>,
+    forgotten_undo_ms: Option<u64>,
 }
 
 impl NoteBuffer {
@@ -72,9 +135,11 @@ impl NoteBuffer {
             baseline: text.clone(),
             text,
             seeded: false,
+            seed: None,
             revision: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            forgotten_undo_ms: None,
         }
     }
 
@@ -84,13 +149,16 @@ impl NoteBuffer {
     /// next reconcile read every seed line as externally deleted and wipe the
     /// note (the pre-created empty daily file bug).
     pub fn with_seed(disk: impl Into<String>, seed: impl Into<String>) -> Self {
+        let seed = seed.into();
         Self {
             baseline: disk.into(),
-            text: seed.into(),
+            text: seed.clone(),
             seeded: true,
+            seed: Some(seed),
             revision: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            forgotten_undo_ms: None,
         }
     }
 
@@ -117,6 +185,7 @@ impl NoteBuffer {
     /// Record that `text()` was just written to disk successfully.
     pub fn mark_saved(&mut self) {
         self.baseline = self.text.clone();
+        self.seed = None;
     }
 
     /// Replace `range` with `insert`; the caller's timestamp drives undo
@@ -148,7 +217,9 @@ impl NoteBuffer {
         }
         // The first real edit makes the seed the user's own content.
         self.seeded = false;
+        let before = text_hash(&self.text);
         self.text.replace_range(start..end, insert);
+        let after = text_hash(&self.text);
         self.revision += 1;
         let cursor_after = start + insert.len();
         self.redo.clear();
@@ -158,6 +229,7 @@ impl NoteBuffer {
             && kind != GroupKind::Other
             && self.undo.last().is_some_and(|g| {
                 g.kind == kind
+                    && g.after == before
                     && now_ms.saturating_sub(g.last_ms) <= COALESCE_MS
                     && match kind {
                         GroupKind::Insert => start == g.cursor_after,
@@ -174,6 +246,7 @@ impl NoteBuffer {
             g.ops.push(op);
             g.cursor_after = cursor_after;
             g.last_ms = now_ms;
+            g.after = after;
         } else {
             // `cursor_before` is relative to the pre-edit text; undo clamps
             // it against the restored text, so it is stored as given.
@@ -183,6 +256,8 @@ impl NoteBuffer {
                 cursor_after,
                 last_ms: now_ms,
                 kind,
+                before,
+                after,
             });
         }
         cursor_after
@@ -203,6 +278,14 @@ impl NoteBuffer {
         self.undo.last().map(|g| g.last_ms)
     }
 
+    /// Timestamp of the newest undo step that had to be forgotten because
+    /// the text it belonged to changed from outside. A history above the
+    /// buffer must not reach past it to something older: the user's later
+    /// work is still in the text, only its record is gone.
+    pub fn forgotten_undo_ms(&self) -> Option<u64> {
+        self.forgotten_undo_ms
+    }
+
     /// Timestamp of the most recently undone step (the next redo), `None`
     /// when there is nothing to redo.
     pub fn last_redo_ms(&self) -> Option<u64> {
@@ -211,37 +294,95 @@ impl NoteBuffer {
 
     /// Discard the most recent undo step without applying it: for an edit
     /// whose undo a higher-level history owns (the buffer half of a
-    /// cross-file move). The text keeps the edit; only the record goes.
+    /// cross-file move). The text keeps the edit; only the record goes, and
+    /// the older steps move to where their text now sits.
     pub fn drop_last_undo(&mut self) {
-        self.undo.pop();
+        let Some(g) = self.undo.pop() else { return };
+        match g.reverted(&self.text).filter(|_| g.after == text_hash(&self.text)) {
+            Some(older) => self.rebase_undo(ChangedLines::between(&older, &self.text)),
+            None => self.forget_undo(self.undo.len()),
+        }
+    }
+
+    /// Forget the oldest `count` undo steps.
+    fn forget_undo(&mut self, count: usize) {
+        let newest = self.undo.drain(..count).map(|g| g.last_ms).max();
+        self.forgotten_undo_ms = self.forgotten_undo_ms.max(newest);
+    }
+
+    /// The text has just changed outside the undo record. Move every step
+    /// clear of the change to where its text now sits and record its hashes
+    /// afresh; the first step that is not clear of it is forgotten, with
+    /// everything older.
+    fn rebase_undo(&mut self, mut change: ChangedLines) {
+        // Walked newest to oldest, taking each step back on a scratch copy,
+        // so `change` and the copy always stand where the step left them.
+        let mut scratch = self.text.clone();
+        let mut hash = text_hash(&scratch);
+        let mut kept_from = self.undo.len();
+        'steps: for (i, g) in self.undo.iter_mut().enumerate().rev() {
+            g.after = hash;
+            let mut followed = false;
+            for (n, op) in g.ops.iter_mut().rev().enumerate() {
+                let Some(follows) = change.is_before(op) else { break 'steps };
+                followed = follows;
+                if n == 0 {
+                    g.cursor_after = change.shift(g.cursor_after, follows);
+                }
+                if follows {
+                    op.at = change.shift(op.at, true);
+                } else {
+                    change.resize_before(op.inserted.len(), op.removed.len());
+                }
+                if !op.revert(&mut scratch) || !change.stands_alone(&scratch) {
+                    break 'steps;
+                }
+            }
+            g.cursor_before = change.shift(g.cursor_before, followed);
+            hash = text_hash(&scratch);
+            g.before = hash;
+            kept_from = i;
+        }
+        self.forget_undo(kept_from);
     }
 
     /// Undo the most recent group. Returns the cursor position to restore,
-    /// `None` if there was nothing to undo.
+    /// `None` if there was nothing to undo. A step that does not belong to
+    /// the current text is forgotten, never applied.
     pub fn undo(&mut self) -> Option<usize> {
-        let g = self.undo.pop()?;
-        for op in g.ops.iter().rev() {
-            let end = op.at + op.inserted.len();
-            self.text.replace_range(op.at..end, &op.removed);
+        let now = text_hash(&self.text);
+        while let Some(g) = self.undo.pop() {
+            if g.after == now
+                && let Some(text) = g.reverted(&self.text)
+            {
+                self.text = text;
+                self.revision += 1;
+                let cursor = floor_boundary(&self.text, g.cursor_before);
+                self.redo.push(g);
+                return Some(cursor);
+            }
+            self.forgotten_undo_ms = self.forgotten_undo_ms.max(Some(g.last_ms));
         }
-        self.revision += 1;
-        let cursor = floor_boundary(&self.text, g.cursor_before);
-        self.redo.push(g);
-        Some(cursor)
+        None
     }
 
     /// Re-apply the most recently undone group. Returns the cursor position
-    /// to restore, `None` if there was nothing to redo.
+    /// to restore, `None` if there was nothing to redo. Checked like
+    /// [`Self::undo`].
     pub fn redo(&mut self) -> Option<usize> {
-        let g = self.redo.pop()?;
-        for op in &g.ops {
-            let end = op.at + op.removed.len();
-            self.text.replace_range(op.at..end, &op.inserted);
+        let now = text_hash(&self.text);
+        while let Some(g) = self.redo.pop() {
+            if g.before == now
+                && let Some(text) = g.reapplied(&self.text)
+            {
+                self.text = text;
+                self.revision += 1;
+                let cursor = floor_boundary(&self.text, g.cursor_after);
+                self.undo.push(g);
+                return Some(cursor);
+            }
         }
-        self.revision += 1;
-        let cursor = floor_boundary(&self.text, g.cursor_after);
-        self.undo.push(g);
-        Some(cursor)
+        None
     }
 
     /// Enter at `offset`, NotePlan-style: at the end of a list line the list
@@ -527,11 +668,14 @@ impl NoteBuffer {
     /// the merge path for watcher events landing mid-edit and for saves over
     /// a changed file. After this, `text()` holds the merge and the baseline
     /// is `disk`, so a subsequent clean save writes exactly the merge.
-    /// Returns the (clamped) cursor and any conflicting local hunks the
-    /// caller must surface.
+    /// The change is never an undo step: undo takes back only what was done
+    /// here. Returns the cursor, moved with its text, and any conflicting
+    /// local hunks the caller must surface.
     pub fn reconcile(&mut self, disk: &str, cursor: usize) -> (usize, Vec<String>) {
-        self.try_reconcile(disk, cursor, |_| Ok::<_, std::convert::Infallible>(()))
-            .unwrap_or_else(|never| match never {})
+        let done = self
+            .try_reconcile(disk, cursor, |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {});
+        (done.cursor, done.conflicts)
     }
 
     /// Preserve the full local text before applying a conflicting merge.
@@ -541,9 +685,9 @@ impl NoteBuffer {
         disk: &str,
         cursor: usize,
         preserve: impl FnOnce(&str) -> Result<(), E>,
-    ) -> Result<(usize, Vec<String>), E> {
+    ) -> Result<Reconciled, E> {
         if disk == self.baseline {
-            return Ok((floor_boundary(&self.text, cursor), Vec::new()));
+            return Ok(self.reconciled(cursor, Vec::new(), PositionMap::default()));
         }
         if self.seeded {
             // The file changed under an untouched seed. Still blank: keep
@@ -551,33 +695,250 @@ impl NoteBuffer {
             // is no longer blank, the seed bows out, and the disk side is
             // adopted wholesale — nothing typed exists to conflict with.
             self.baseline = disk.to_string();
+            let mut positions = PositionMap::default();
             if !disk.trim().is_empty() {
+                positions = PositionMap::between(&self.text, disk);
                 self.text = disk.to_string();
                 self.revision += 1;
                 self.seeded = false;
+                self.seed = None;
                 self.undo.clear();
                 self.redo.clear();
             }
-            return Ok((floor_boundary(&self.text, cursor), Vec::new()));
+            return Ok(self.reconciled(cursor, Vec::new(), positions));
         }
-        let merged = merge3(&self.baseline, disk, &self.text);
-        if !merged.conflicts.is_empty() {
-            preserve(&self.text)?;
-        }
-        if merged.text != self.text {
-            let old = std::mem::replace(&mut self.text, merged.text);
+        let arrived = self.baseline.trim().is_empty() && !disk.trim().is_empty();
+        let (text, conflicts) = match self.seed.take_if(|_| arrived) {
+            // The day was blank when the user typed over its seed: their
+            // lines go into the real note, the seed's own do not.
+            Some(seed) => (adopt_seeded(&seed, &self.text, disk), Vec::new()),
+            None => {
+                let merged = merge3(&self.baseline, disk, &self.text);
+                if !merged.conflicts.is_empty() {
+                    preserve(&self.text)?;
+                }
+                (merged.text, merged.conflicts)
+            }
+        };
+        let mut positions = PositionMap::default();
+        if text != self.text {
+            positions = PositionMap::between(&self.text, &text);
+            let change = ChangedLines::between(&self.text, &text);
+            self.text = text;
             self.revision += 1;
             self.redo.clear();
-            self.undo.push(UndoGroup {
-                ops: vec![EditOp { at: 0, removed: old, inserted: self.text.clone() }],
-                cursor_before: cursor,
-                cursor_after: floor_boundary(&self.text, cursor),
-                last_ms: 0,
-                kind: GroupKind::Other,
-            });
+            self.rebase_undo(change);
         }
         self.baseline = disk.to_string();
-        Ok((floor_boundary(&self.text, cursor), merged.conflicts))
+        Ok(self.reconciled(cursor, conflicts, positions))
+    }
+
+    fn reconciled(
+        &self,
+        cursor: usize,
+        conflicts: Vec<String>,
+        positions: PositionMap,
+    ) -> Reconciled {
+        let cursor = floor_boundary(&self.text, positions.map(cursor));
+        Reconciled { cursor, conflicts, positions }
+    }
+}
+
+/// The one block of whole lines that differs between two texts: bytes
+/// `start..old_end` of the old became `start..new_end` of the new.
+struct ChangedLines {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+    /// The block begins at the start of a line. Otherwise it begins at the
+    /// end of a last line that has no newline of its own, and one side of it
+    /// opens with that newline.
+    opens_line: bool,
+}
+
+impl ChangedLines {
+    fn between(old: &str, new: &str) -> Self {
+        let (a, b): (Vec<&str>, Vec<&str>) =
+            (old.split('\n').collect(), new.split('\n').collect());
+        let shorter = a.len().min(b.len());
+        let above = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let below = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take(shorter - above)
+            .take_while(|(x, y)| x == y)
+            .count();
+        let opens_line = above < shorter || below > 0;
+        let start = line_offset(&a, above) - usize::from(!opens_line);
+        let tail: usize = a[a.len() - below..].iter().map(|l| l.len() + 1).sum();
+        // The last line carries no newline, so the tail counts one too many.
+        let tail = tail.saturating_sub(1);
+        Self { start, old_end: old.len() - tail, new_end: new.len() - tail, opens_line }
+    }
+
+    /// Whether the change lies before the text `op` inserted (so the op
+    /// moves with it) or after it; `None` when they touch the same lines.
+    fn is_before(&self, op: &EditOp) -> Option<bool> {
+        let end = op.at + op.inserted.len();
+        if op.at >= self.old_end && (end > self.start || self.opens_line) {
+            Some(true)
+        } else if end <= self.start {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Where a position beside the change goes. `follows` settles the one
+    /// that sits exactly at it.
+    fn shift(&self, at: usize, follows: bool) -> usize {
+        if at > self.old_end || (at == self.old_end && follows) {
+            at - self.old_end + self.new_end
+        } else {
+            at
+        }
+    }
+
+    /// Text above the change went from `old` bytes long to `new`.
+    fn resize_before(&mut self, old: usize, new: usize) {
+        for at in [&mut self.start, &mut self.old_end, &mut self.new_end] {
+            *at = *at - old + new;
+        }
+    }
+
+    /// Whether the change's new lines are still lines of their own in `text`,
+    /// not run together with what is around them; for a removal, whether the
+    /// lines it left on either side are.
+    fn stands_alone(&self, text: &str) -> bool {
+        let (Some(above), Some(own), Some(below)) = (
+            text.get(..self.start),
+            text.get(self.start..self.new_end),
+            text.get(self.new_end..),
+        ) else {
+            return false;
+        };
+        let apart = |upper: &str, lower: &str| {
+            upper.is_empty() || lower.is_empty() || upper.ends_with('\n') || lower.starts_with('\n')
+        };
+        if own.is_empty() { apart(above, below) } else { apart(above, own) && apart(own, below) }
+    }
+}
+
+/// Byte offset of line `ix` in a text split into `lines` at its newlines.
+fn line_offset(lines: &[&str], ix: usize) -> usize {
+    lines.iter().take(ix).map(|l| l.len() + 1).sum()
+}
+
+/// Where the positions of one text have gone in the text that replaced it.
+/// The default leaves every position where it is.
+#[derive(Default)]
+pub struct PositionMap(Option<ReplacedText>);
+
+struct ReplacedText {
+    old: String,
+    new: String,
+    /// For each line of `old`, the line of `new` it still stands as.
+    partners: Vec<Option<usize>>,
+}
+
+impl PositionMap {
+    pub fn between(old: &str, new: &str) -> Self {
+        if old == new {
+            return Self::default();
+        }
+        let (a, b): (Vec<&str>, Vec<&str>) =
+            (old.split('\n').collect(), new.split('\n').collect());
+        let mut partners = vec![None; a.len()];
+        for (i, j) in lcs_pairs(&a, &b) {
+            partners[i] = Some(j);
+        }
+        Self(Some(ReplacedText { old: old.to_string(), new: new.to_string(), partners }))
+    }
+
+    /// The new place of byte `at`: the same column of the same line; on a
+    /// rewritten line, the same text; the start of what follows when the
+    /// line is gone. Always a character boundary of the new text.
+    pub fn map(&self, at: usize) -> usize {
+        let Some(ReplacedText { old, new, partners }) = &self.0 else { return at };
+        let at = floor_boundary(old, at);
+        let (a, b): (Vec<&str>, Vec<&str>) =
+            (old.split('\n').collect(), new.split('\n').collect());
+        let line = old[..at].matches('\n').count();
+        let col = at - line_offset(&a, line);
+        if let Some(j) = partners[line] {
+            return floor_boundary(new, line_offset(&b, j) + col);
+        }
+        // The run of rewritten lines this one sits in, on both sides.
+        let (a_start, b_start) = partners[..line]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, j)| Some((i + 1, (*j)? + 1)))
+            .unwrap_or((0, 0));
+        let (a_end, b_end) = partners
+            .iter()
+            .enumerate()
+            .skip(line)
+            .find_map(|(i, j)| Some((i, (*j)?)))
+            .unwrap_or((a.len(), b.len()));
+        let mapped = if a_end - a_start == b_end - b_start {
+            let j = b_start + line - a_start;
+            line_offset(&b, j) + map_column(a[line], b[j], col)
+        } else {
+            line_offset(&b, b_end)
+        };
+        floor_boundary(new, mapped)
+    }
+
+    /// [`Self::map`] for the end of a range, which stays with the text before
+    /// it: past a line break, that is the line above, not the one below.
+    pub fn map_end(&self, at: usize) -> usize {
+        let mapped = self.map(at);
+        match &self.0 {
+            Some(ReplacedText { old, new, .. })
+                if old[..floor_boundary(old, at)].ends_with('\n') =>
+            {
+                floor_boundary(new, self.map(at - 1) + 1).min(mapped)
+            }
+            _ => mapped,
+        }
+    }
+
+    /// [`Self::map`] for a range whose text the caller relies on: `None` when
+    /// that text no longer stands there.
+    pub fn map_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let mapped = self.map(range.start)..self.map_end(range.end);
+        match &self.0 {
+            Some(ReplacedText { old, new, .. }) => {
+                let held = old.get(range.clone())?;
+                (new.get(mapped.clone()) == Some(held)).then_some(mapped)
+            }
+            None => Some(mapped),
+        }
+    }
+}
+
+/// Where column `col` of a line goes when `old` is rewritten as `new`: text
+/// before the changed part stays, text after it moves with it, and a column
+/// inside it is held to its new end.
+fn map_column(old: &str, new: &str, col: usize) -> usize {
+    let same = |(x, y): &(char, char)| x == y;
+    let bytes = |(x, _): (char, char)| x.len_utf8();
+    let head: usize = old.chars().zip(new.chars()).take_while(same).map(bytes).sum();
+    let tail: usize = old[head..]
+        .chars()
+        .rev()
+        .zip(new[head..].chars().rev())
+        .take_while(same)
+        .map(bytes)
+        .sum();
+    if col >= old.len() - tail {
+        new.len() - (old.len() - col)
+    } else if col <= head {
+        col
+    } else {
+        new.len() - tail
     }
 }
 
@@ -593,6 +954,9 @@ fn floor_boundary(text: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScratchRoot;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn typing_run_is_one_undo_step() {
@@ -972,15 +1336,16 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_is_undoable() {
+    fn reconcile_is_never_an_undo_step() {
         let mut b = NoteBuffer::new("a\nb\n");
         b.edit(0..1, "A", 1, 1000);
         b.reconcile("a\nb\nagent\n", 1);
         assert_eq!(b.text(), "A\nb\nagent\n");
+        assert_eq!(b.last_undo_ms(), Some(1000));
         b.undo();
-        assert_eq!(b.text(), "A\nb\n");
-        b.undo();
-        assert_eq!(b.text(), "a\nb\n");
+        assert_eq!(b.text(), "a\nb\nagent\n");
+        assert_eq!(b.undo(), None);
+        assert_eq!(b.text(), "a\nb\nagent\n");
     }
 
     #[test]
@@ -1064,5 +1429,533 @@ mod tests {
         b.mark_saved();
         assert!(!b.is_dirty());
         assert_eq!(b.baseline(), "a\nb\n");
+    }
+
+    // --- outside changes and the undo record -------------------------------
+
+    const DAY: &str = "### Todays Tasks\n* one\n\n### Daily Notes\nRang the plumber\n";
+
+    fn save(path: &Path, b: &mut NoteBuffer, cursor: usize) -> crate::DocumentSave {
+        let recovery = path.parent().unwrap().join("recovery");
+        crate::DocumentLifecycle::new(recovery).save_buffer(path, b, cursor, false)
+    }
+
+    fn reload(path: &Path, b: &mut NoteBuffer, cursor: usize) -> usize {
+        b.reconcile(&fs::read_to_string(path).unwrap(), cursor).0
+    }
+
+    #[test]
+    fn f1_a_caret_stays_with_its_text_when_a_line_lands_above() {
+        let mut b = NoteBuffer::new("a\nb\n");
+        assert_eq!(b.reconcile("new\na\nb\n", 4).0, 8, "the end of the note");
+        let mut b = NoteBuffer::new("a\nb\n");
+        assert_eq!(b.reconcile("new\na\nb\n", 3).0, 7, "after b");
+        // The caret's own line is rewritten around it.
+        let mut b = NoteBuffer::new("x\n* call Sam\n");
+        let (at, _) = b.reconcile("x\n* [x] call Sam\n", 6);
+        assert_eq!(&b.text()[at..], "ll Sam\n");
+    }
+
+    #[test]
+    fn f1_b_the_rest_of_a_word_lands_where_he_was_typing() {
+        let root = ScratchRoot::new("caret-word");
+        let path = root.write("Calendar/20261224.md", DAY);
+        let mut b = NoteBuffer::new(DAY);
+        let c = b.edit(DAY.len()..DAY.len(), "about the boi", DAY.len(), 1000);
+        crate::append_to_section(&path, "Todays Tasks", "* Call Sam back").unwrap();
+        let saved = save(&path, &mut b, c);
+        assert!(saved.saved && saved.change.conflict_copy.is_none());
+        let c = saved.change.cursor;
+        let c = b.edit(c..c, "ler", c, 1400);
+        save(&path, &mut b, c);
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("### Daily Notes\n"), "{disk}");
+        assert!(disk.contains("about the boiler"), "{disk}");
+    }
+
+    #[test]
+    fn f2_undo_takes_back_his_own_line_not_the_agents() {
+        let root = ScratchRoot::new("undo-own");
+        let path = root.write("Calendar/20261224.md", DAY);
+        let mut b = NoteBuffer::new(DAY);
+        let c = b.edit(DAY.len()..DAY.len(), "my line\n", DAY.len(), 1000);
+        save(&path, &mut b, c);
+        crate::append_to_section(&path, "Todays Tasks", "* agent line").unwrap();
+        reload(&path, &mut b, c);
+        let c = b.undo().unwrap();
+        save(&path, &mut b, c);
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("* agent line"), "undo deleted the agent's line: {disk}");
+        assert!(!disk.contains("my line"), "undo did not take back his own line: {disk}");
+    }
+
+    #[test]
+    fn f2_b_a_note_only_open_never_typed_in() {
+        let mut b = NoteBuffer::new("a\n");
+        b.reconcile("a\nagent\n", 0);
+        b.undo();
+        assert_eq!(b.text(), "a\nagent\n");
+        assert!(!b.is_dirty());
+    }
+
+    #[test]
+    fn a_dropped_record_never_replays_older_steps() {
+        let mut b = NoteBuffer::new("14:00 call\n");
+        b.reconcile("14:00 - 14:45 call\n", 0);
+        b.reconcile("14:00 call\n", 0);
+        b.drop_last_undo();
+        b.undo();
+        assert_eq!(b.text(), "14:00 call\n");
+    }
+
+    /// The app's two histories over one open note: the buffer's own steps,
+    /// and timeline drags `(ms, line index, before, after)` made on disk.
+    struct TwoHistories {
+        path: PathBuf,
+        b: NoteBuffer,
+        cursor: usize,
+        drags: Vec<(u64, usize, String, String)>,
+    }
+
+    impl TwoHistories {
+        fn new(root: &ScratchRoot, text: &str) -> Self {
+            let path = root.write("Calendar/20261224.md", text);
+            Self { path, b: NoteBuffer::new(text), cursor: 0, drags: Vec::new() }
+        }
+
+        fn flush(&mut self) {
+            self.cursor = save(&self.path, &mut self.b, self.cursor).change.cursor;
+        }
+
+        fn reload(&mut self) {
+            self.cursor = reload(&self.path, &mut self.b, self.cursor);
+        }
+
+        fn retime(
+            &mut self,
+            ms: u64,
+            idx: usize,
+            before: &str,
+            start: (u32, u32),
+            end: Option<(u32, u32)>,
+        ) {
+            let time = |(h, m)| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+            let after = crate::retime_line(before, time(start), end.map(time)).unwrap();
+            self.flush();
+            let idx =
+                crate::replace_line_on_disk(&self.path, idx, before, &after).unwrap().unwrap();
+            self.drags.push((ms, idx, before.into(), after));
+            self.reload();
+        }
+
+        /// Whether the chord took back a drag rather than a buffer step.
+        fn undo(&mut self) -> bool {
+            let newest = self.b.last_undo_ms().max(self.b.forgotten_undo_ms());
+            let drag = self.drags.pop_if(|d| newest.is_none_or(|ms| d.0 > ms));
+            if let Some((_, idx, before, after)) = drag {
+                self.flush();
+                crate::replace_line_on_disk(&self.path, idx, &after, &before).unwrap();
+                self.reload();
+                return true;
+            }
+            if let Some(cursor) = self.b.undo() {
+                self.cursor = cursor;
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn f3b_retime_shorter_then_undo_twice() {
+        let root = ScratchRoot::new("retime-shorter");
+        let text = "### Todays Tasks\n* 14:00 - 15:00 dentist\n";
+        let mut w = TwoHistories::new(&root, text);
+        w.retime(5000, 1, "* 14:00 - 15:00 dentist", (9, 0), Some((10, 0)));
+        w.undo();
+        w.undo();
+        w.flush();
+        assert_eq!(w.b.text(), text);
+        assert_eq!(fs::read_to_string(&w.path).unwrap(), text);
+    }
+
+    #[test]
+    fn f3c_cmd_z_after_an_agent_write_undoes_his_typing_not_an_old_drag() {
+        let root = ScratchRoot::new("typing-not-drag");
+        let mut w = TwoHistories::new(&root, "* 14:00 dentist\nnotes\n");
+        w.retime(1000, 0, "* 14:00 dentist", (16, 0), None);
+        let end = w.b.text().len();
+        w.cursor = w.b.edit(end..end, "typed later", end, 9000);
+        w.flush();
+        crate::append_line(&w.path, "* agent").unwrap();
+        w.reload();
+        assert!(!w.undo(), "the old drag was undone instead of the typing");
+        assert!(w.b.text().contains("16:00"));
+        assert!(!w.b.text().contains("typed later"));
+        assert!(w.b.text().contains("* agent"));
+    }
+
+    #[test]
+    fn f3d_dropping_a_merge_step_that_was_already_there() {
+        let mut b = NoteBuffer::new("aaa\nbbb\n");
+        b.edit(7..7, " typed", 7, 500);
+        b.mark_saved();
+        b.reconcile("agent line\naaa\nbbb typed\n", 13);
+        b.undo();
+        assert_eq!(b.text(), "agent line\naaa\nbbb\n");
+    }
+
+    #[test]
+    fn f3d_an_unrecorded_block_removal_whose_undo_was_refused() {
+        let mut b = NoteBuffer::new("* moved task\nsecond\nthird\n");
+        b.edit(19..19, " typed", 19, 500);
+        b.remove_blocks(&[0..12], 0, 1000);
+        b.drop_last_undo();
+        b.undo();
+        assert_eq!(b.text(), "second\nthird\n");
+    }
+
+    #[test]
+    fn f1_a_b_timeline() {
+        for (text, start, end) in [
+            ("14:00 call\n", (14, 0), Some((14, 45))),
+            ("* 10:00 call\n* next\n", (9, 0), None),
+        ] {
+            let root = ScratchRoot::new("timeline");
+            let mut w = TwoHistories::new(&root, text);
+            w.retime(1000, 0, text.lines().next().unwrap(), start, end);
+            assert_ne!(w.b.text(), text);
+            assert!(w.undo());
+            assert_eq!(w.b.text(), text);
+            w.undo();
+            assert_eq!(w.b.text(), text, "the second undo changes nothing");
+        }
+    }
+
+    /// The buffer and disk halves of dragging `line` onto tomorrow's note.
+    /// Returns tomorrow's note and the line's index in today's.
+    fn drag_away(
+        b: &mut NoteBuffer,
+        today: &Path,
+        root: &ScratchRoot,
+        line: &str,
+        ms: u64,
+    ) -> (PathBuf, usize) {
+        let range = crate::block_range(b.text(), b.text().find(line).unwrap());
+        let block = b.text()[range.clone()].to_string();
+        let idx = b.text()[..range.start].matches('\n').count();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let tomorrow = crate::insert_block_at_top(&root.0, day, &block, "off").unwrap();
+        b.remove_blocks(&[range], 0, ms);
+        b.drop_last_undo();
+        save(today, b, 0);
+        (tomorrow, idx)
+    }
+
+    #[test]
+    fn f1_c_lost_task() {
+        let root = ScratchRoot::new("lost-task");
+        let text = "* a\n* moved task\n* z\n";
+        let today = root.write("Calendar/20261224.md", text);
+        let mut b = NoteBuffer::new(text);
+        let (tomorrow, idx) = drag_away(&mut b, &today, &root, "* moved task", 1000);
+        let end = b.text().len();
+        b.edit(end..end, "typed\n", end, 5000);
+        save(&today, &mut b, 0);
+        crate::append_line(&today, "* agent line").unwrap();
+        reload(&today, &mut b, 0);
+        // The drag is taken back on disk, then folded into the open note.
+        crate::remove_block_lines(&tomorrow, "* moved task").unwrap().unwrap();
+        crate::insert_block_at_line(&today, idx, "* moved task").unwrap();
+        reload(&today, &mut b, 0);
+        b.undo();
+        assert_eq!(b.text(), "* a\n* moved task\n* z\n* agent line\n");
+    }
+
+    #[test]
+    fn f1_d_refused_vault_undo() {
+        let root = ScratchRoot::new("refused-undo");
+        let text = "* a\n* moved task\n* z\n";
+        let today = root.write("Calendar/20261224.md", text);
+        let mut b = NoteBuffer::new(text);
+        b.edit(text.len()..text.len(), "typed line", text.len(), 500);
+        let (tomorrow, _) = drag_away(&mut b, &today, &root, "* moved task", 1000);
+        crate::replace_line_on_disk(&tomorrow, 0, "* moved task", "* [x] moved task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::remove_block_lines(&tomorrow, "* moved task").unwrap(), None);
+        b.undo();
+        assert_eq!(b.text(), "* a\n* z\n");
+    }
+
+    #[test]
+    fn f1_fix_check_misses_deletions() {
+        for (text, undone) in [
+            ("* a\n* moved task\n* z end\n", "* a\n* z end\n"),
+            (
+                "* a\n* moved task\n* z end\n* one more line here\n",
+                "* a\n* z end\n* one more line here\n",
+            ),
+        ] {
+            let mut b = NoteBuffer::new(text);
+            let at = text.find(" end").unwrap();
+            b.edit(at..at + 4, "", at + 4, 500);
+            let range = crate::block_range(b.text(), 4);
+            b.remove_blocks(&[range], 0, 1000);
+            b.drop_last_undo();
+            b.undo();
+            assert_eq!(b.text(), undone);
+        }
+    }
+
+    #[test]
+    fn f5_a_real_note_arriving_under_an_edited_seed() {
+        let seed = "### Todays Tasks\n\n### Daily Notes\n\n";
+        let real = "### Plan\n- p\n\n### Todays Tasks\n* t1\n\n### Daily Notes\n";
+        let root = ScratchRoot::new("seed-arrival");
+        let path = root.0.join("Calendar/20261225.md");
+        let mut b = NoteBuffer::with_seed("", seed);
+        let c = b.edit(seed.len() - 1..seed.len() - 1, "typed", seed.len() - 1, 1000);
+        fs::write(&path, real).unwrap();
+        let out = save(&path, &mut b, c);
+        assert!(out.change.conflict_copy.is_none());
+        let disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(disk, format!("{real}typed\n"));
+        assert_eq!(&disk[..out.change.cursor], format!("{real}typed"));
+    }
+
+    #[test]
+    fn dropping_a_removed_line_keeps_the_typing_on_the_line_below() {
+        // The two lines open alike, so the shortest byte difference would
+        // reach into the line that was typed.
+        let mut b = NoteBuffer::new("* call Sam\n");
+        b.edit(11..11, "* call Bob", 11, 500);
+        b.remove_blocks(&[0..10], 0, 1000);
+        b.drop_last_undo();
+        assert_eq!(b.text(), "* call Bob");
+        assert_eq!(b.last_undo_ms(), Some(500));
+        assert_eq!(b.forgotten_undo_ms(), None, "the dropped record itself is not forgotten work");
+        b.undo();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn a_step_on_a_line_the_outside_rewrote_is_forgotten_with_everything_older() {
+        let mut b = NoteBuffer::new("a\nb\nc\n");
+        b.edit(5..5, "1", 5, 1000);
+        b.break_undo_group();
+        b.edit(3..3, "2", 3, 2000);
+        b.break_undo_group();
+        b.edit(1..1, "3", 1, 3000);
+        b.mark_saved();
+        b.reconcile("a3\nB2\nc1\n", 0);
+        assert_eq!(b.last_undo_ms(), Some(3000));
+        assert_eq!(b.forgotten_undo_ms(), Some(2000));
+        b.undo();
+        assert_eq!(b.text(), "a\nB2\nc1\n");
+        assert_eq!(b.undo(), None);
+        b.redo();
+        assert_eq!(b.text(), "a3\nB2\nc1\n");
+    }
+
+    #[test]
+    fn undo_never_joins_an_outside_line_to_its_neighbours() {
+        // A line split in two, with somebody else's line now in between.
+        let mut b = NoteBuffer::new("ab\n");
+        b.edit(1..1, "\n", 1, 1000);
+        b.mark_saved();
+        b.reconcile("a\nX\nb\n", 0);
+        assert_eq!(b.undo(), None);
+        assert_eq!(b.text(), "a\nX\nb\n");
+        // The end of the last line deleted, then that line rewritten.
+        let mut b = NoteBuffer::new("a\nb end");
+        b.edit(3..7, "", 7, 1000);
+        b.mark_saved();
+        b.reconcile("a\nB", 0);
+        assert_eq!(b.undo(), None);
+        assert_eq!(b.text(), "a\nB");
+    }
+
+    #[test]
+    fn a_step_recorded_on_another_text_is_forgotten_not_applied() {
+        let mut b = NoteBuffer::new("one two\n");
+        b.edit(3..7, "", 7, 1000);
+        // A deletion always finds its own (empty) insertion in place.
+        b.text = "six ten\n".into();
+        assert_eq!(b.undo(), None);
+        assert_eq!(b.text(), "six ten\n");
+        assert_eq!(b.forgotten_undo_ms(), Some(1000));
+        let mut b = NoteBuffer::new("one\n");
+        b.edit(3..3, " two", 3, 1000);
+        b.undo();
+        b.text = "six\n".into();
+        assert_eq!(b.redo(), None);
+        assert_eq!(b.text(), "six\n");
+    }
+
+    #[test]
+    fn positions_move_with_their_text() {
+        let map = |old: &str, new: &str, at: usize| PositionMap::between(old, new).map(at);
+        // The line is gone: the start of what follows, or the end.
+        assert_eq!(map("a\ngone\nb\n", "a\nb\n", 4), 2);
+        assert_eq!(map("a\ngone", "a", 5), 1);
+        // One line became two: no column to keep.
+        assert_eq!(map("a\nold\nb\n", "a\nx\ny\nb\n", 3), 6);
+        // Inside the part that was rewritten: its new end.
+        assert_eq!(map("at 14:00 call\n", "at 9:30 call\n", 6), 6);
+        assert_eq!(map("at 14:00 call\n", "at 9:30 call\n", 2), 2);
+        assert_eq!(map("at 14:00 call\n", "at 9:30 call\n", 13), 12);
+        // Never inside a character, however far out the position was.
+        assert_eq!(map("£\n", "a£\n", 1), 1);
+        assert_eq!(map("a", "é", 99), 2);
+        let moved = PositionMap::between("one\ntwo\n", "new\none\nTWO\n");
+        assert_eq!(moved.map_range(&(0..3)), Some(4..7));
+        assert_eq!(moved.map_range(&(4..7)), None, "that text is gone");
+        // The end of a range stays with the line above it.
+        let under = PositionMap::between("a\nb\n", "a\nnew\nb\n");
+        assert_eq!((under.map(2), under.map_end(2)), (6, 2));
+        assert_eq!(under.map_range(&(0..2)), Some(0..2));
+        let gone = PositionMap::between("a\nx\ny\nb\n", "a\nb\n");
+        assert_eq!(gone.map_end(6), 2);
+    }
+
+    #[test]
+    fn a_seed_is_let_go_at_the_first_save() {
+        let mut b = NoteBuffer::with_seed("", "## Tasks\n");
+        b.edit(9..9, "mine\n", 9, 1000);
+        b.mark_saved();
+        // Clearing the note and refilling it elsewhere is an ordinary merge.
+        let (_, conflicts) = b.reconcile("", 0);
+        assert!(conflicts.is_empty());
+        b.reconcile("## Tasks\ntheirs\n", 0);
+        assert_eq!(b.text(), "## Tasks\ntheirs\n");
+        // An untouched seed maps positions too.
+        let mut b = NoteBuffer::with_seed("", "## Tasks\n\n## Notes\n");
+        let (at, _) = b.reconcile("intro\n## Tasks\n* t\n\n## Notes\n", 13);
+        assert_eq!(&b.text()[at..], "Notes\n");
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Typing, deleting, saving, undoing and redoing while somebody else
+    /// inserts, rewrites and deletes whole lines. Lines the outside wrote
+    /// hold a `<`; the typing side never edits one, so every one of them has
+    /// to stand, in order, until the outside itself changes it.
+    #[test]
+    fn random_editing_never_undoes_an_outside_line() {
+        fn line_at(text: &str, at: usize) -> usize {
+            text[..at].matches('\n').count()
+        }
+        fn outside(text: &str) -> Vec<String> {
+            text.lines().filter(|l| l.contains('<')).map(str::to_string).collect()
+        }
+        let mut r = Rng(42);
+        let (mut undone, mut merged) = (0, 0);
+        for round in 0..1500 {
+            let mut b = NoteBuffer::new("### T\n* one\n\n### N\ntext\n");
+            let mut c = 5;
+            let mut theirs: Vec<String> = Vec::new();
+            for step in 0..30u64 {
+                let ms = 1000 + step * 400;
+                let own: Vec<Range<usize>> = {
+                    let mut at = 0;
+                    b.text()
+                        .split('\n')
+                        .map(|l| {
+                            let line = at..at + l.len();
+                            at = line.end + 1;
+                            line
+                        })
+                        .filter(|l| !b.text()[l.clone()].contains('<'))
+                        .collect()
+                };
+                match r.below(9) {
+                    0..=2 if !own.is_empty() => {
+                        let on_own = own.iter().any(|l| (l.start..=l.end).contains(&c));
+                        if !on_own || r.below(3) == 0 {
+                            c = own[r.below(own.len())].end;
+                            b.break_undo_group();
+                        }
+                        let line = format!("\nline {round}-{step} ");
+                        c = b.edit(c..c, ["x", "é", line.as_str()][r.below(3)], c, ms);
+                    }
+                    3 if !own.is_empty() => {
+                        // The tail of a line of his own, or the whole line.
+                        let line = own[r.below(own.len())].clone();
+                        let whole = r.below(2) == 0 && line.end < b.text().len();
+                        let range = if whole {
+                            line.start..line.end + 1
+                        } else {
+                            line.start + line.len() / 2..line.end
+                        };
+                        c = b.edit(range, "", c, ms);
+                    }
+                    4 | 5 => {
+                        if let Some(at) = b.undo() {
+                            c = at;
+                            undone += 1;
+                        }
+                    }
+                    6 => {
+                        if let Some(at) = b.redo() {
+                            c = at;
+                        }
+                    }
+                    _ => {
+                        b.mark_saved();
+                        let tag = format!("<{round}-{step}>");
+                        let mut lines: Vec<String> =
+                            b.text().split('\n').map(str::to_string).collect();
+                        let before = line_at(b.text(), c);
+                        let col = b.text()[..c].rsplit('\n').next().unwrap().to_string();
+                        let at = r.below(lines.len());
+                        let mut expected = before;
+                        match r.below(4) {
+                            0 if lines.len() > 1 => {
+                                lines.remove(at);
+                                expected -= usize::from(at < before);
+                            }
+                            1 => lines[at] = format!("{tag}{}", lines[at].replace('<', "")),
+                            _ => {
+                                lines.insert(at, tag);
+                                expected += usize::from(at <= before);
+                            }
+                        }
+                        let disk = lines.join("\n");
+                        c = b.reconcile(&disk, c).0;
+                        assert_eq!(b.text(), disk);
+                        merged += 1;
+                        // Blank lines are alike, so a caret on one may land
+                        // on its neighbour.
+                        if at != before && !col.is_empty() {
+                            assert_eq!(line_at(&disk, c), expected, "caret left its line");
+                            assert!(disk[..c].ends_with(&col), "caret left its column");
+                        }
+                        theirs = outside(&disk);
+                    }
+                }
+                assert!(b.text().is_char_boundary(c));
+                assert_eq!(outside(b.text()), theirs, "round {round}, step {step}");
+                let now = b.text().to_string();
+                let mut steps = 0;
+                while b.undo().is_some() {
+                    steps += 1;
+                    assert_eq!(outside(b.text()), theirs, "round {round}, step {step}, undoing");
+                }
+                for _ in 0..steps {
+                    assert!(b.redo().is_some());
+                }
+                assert_eq!(b.text(), now, "undo all, redo all");
+            }
+        }
+        assert!(undone > 1000 && merged > 1000, "{undone} undos over {merged} merges");
     }
 }

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{NoteBuffer, NoteLock, RecoverySnapshot, TextSave};
+use crate::{NoteBuffer, NoteLock, PositionMap, RecoverySnapshot, TextSave};
 
 pub struct DocumentLifecycle {
     recovery_dir: PathBuf,
@@ -11,6 +11,8 @@ pub struct DocumentLifecycle {
 
 pub struct DocumentChange {
     pub cursor: usize,
+    /// Where any other position held in the text has gone.
+    pub positions: PositionMap,
     pub text_changed: bool,
     pub conflict_copy: Option<PathBuf>,
 }
@@ -88,6 +90,7 @@ impl DocumentLifecycle {
         let mut outcome = DocumentSave {
             change: DocumentChange {
                 cursor,
+                positions: PositionMap::default(),
                 text_changed: false,
                 conflict_copy: None,
             },
@@ -161,12 +164,13 @@ fn reconcile(
     let disk = disk.replace("\r\n", "\n");
     let revision = buffer.revision();
     let mut conflict_copy = None;
-    let (cursor, _) = buffer.try_reconcile(&disk, cursor, |local| {
+    let merged = buffer.try_reconcile(&disk, cursor, |local| {
         conflict_copy = Some(crate::write_conflict_copy(path, &encode(local, crlf))?);
         Ok::<_, io::Error>(())
     })?;
     Ok(DocumentChange {
-        cursor,
+        cursor: merged.cursor,
+        positions: merged.positions,
         text_changed: buffer.revision() != revision,
         conflict_copy,
     })

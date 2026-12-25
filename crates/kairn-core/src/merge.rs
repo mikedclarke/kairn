@@ -246,7 +246,7 @@ fn section_end(lines: &[&str], heading: &str) -> Option<usize> {
 
 /// Matched line pairs of a longest common subsequence of `a` and `b`,
 /// as `(index_in_a, index_in_b)`, ascending in both coordinates.
-fn lcs_pairs(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+pub(crate) fn lcs_pairs(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     // Trim the common prefix/suffix first: notes usually differ in one small
     // region, and this keeps the DP table tiny in the common case.
     let mut start = 0;

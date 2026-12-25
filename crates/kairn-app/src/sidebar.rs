@@ -1001,14 +1001,14 @@ impl Workspace {
                     });
                     window.on_mouse_event({
                         let workspace = workspace.clone();
-                        move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                        move |event: &gpui::MouseUpEvent, phase, window, cx| {
                             if phase != gpui::DispatchPhase::Bubble
                                 || event.button != MouseButton::Left
                             {
                                 return;
                             }
                             workspace.update(cx, |ws, cx| {
-                                ws.on_timeline_drag_release(event.position, cx);
+                                ws.on_timeline_drag_release(event.position, window, cx);
                             });
                         }
                     });

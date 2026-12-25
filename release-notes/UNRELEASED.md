@@ -19,3 +19,10 @@ restating the same fact twice; no em dashes. Rewrite to this standard before rel
 ## Fixed
 
 <!-- Bugs that no longer happen. -->
+
+- The caret and selection stay with their text when an open note changes from outside.
+- Cmd+Z takes back only your own edits, never a change made by an agent or another device.
+- Undoing after a drag no longer crashes Kairn, garbles the note, or loses a task.
+- Ticking a task above the cursor no longer moves the cursor away from its text.
+- Typing after dragging a line goes into its text instead of in front of its checkbox.
+- A blank day's template is fitted into the real note when it arrives, instead of doubling its headings.

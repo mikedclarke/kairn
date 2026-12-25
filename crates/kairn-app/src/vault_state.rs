@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Days, Local, NaiveDate, Timelike};
-use gpui::{AppContext as _, Context, Task, Window};
+use gpui::{AppContext as _, Context, Focusable as _, Task, Window};
 use gpui_component::WindowExt;
 use kairn_core as notes;
 use kairn_core::TaskQuery;
@@ -39,6 +39,11 @@ fn relocate_line(text: &str, line_idx: usize, expected: &str) -> Option<usize> {
         lines.iter().enumerate().filter(|(_, l)| **l == expected).map(|(i, _)| i);
     let only = matches.next()?;
     matches.next().is_none().then_some(only)
+}
+
+/// A note's name as the user knows it, for a message about it.
+fn note_name(path: &Path) -> String {
+    path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
 /// Byte offset where line `line_idx` starts (the text length when past the
@@ -662,12 +667,20 @@ impl Workspace {
     pub(crate) fn on_timeline_drag_release(
         &mut self,
         position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(mut drag) = self.timeline_drag.take() else { return };
         cx.notify();
         if !drag.moved {
             return;
+        }
+        // Typing and the undo chord both work straight after a drag.
+        match &self.note_editor {
+            Some(editor) if self.layout != LayoutMode::TerminalFull => {
+                window.focus(&editor.read(cx).focus_handle(cx));
+            }
+            _ => window.focus(&self.focus_handle),
         }
         drag.position = position;
         // Carried onto a calendar day: the whole block moves to that day's
@@ -801,8 +814,7 @@ impl Workspace {
 
     /// Take back the newest cross-note move or retime: both halves are disk
     /// edits verified by content, so a vault that changed underneath (sync,
-    /// an agent, the other machine) makes the undo refuse quietly rather
-    /// than guess.
+    /// an agent, the other machine) makes the undo refuse rather than guess.
     pub(crate) fn vault_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::history::VaultOp;
         if !self.flush_note_editor(cx) {
@@ -811,37 +823,41 @@ impl Workspace {
         let Some(op) = self.vault_history.pop_undo() else { return };
         match op {
             VaultOp::Transfer { ms, from, to, block, from_line_idx, to_line_idx } => {
-                match notes::remove_block_lines(&to, &block) {
-                    Ok(Some(_)) => {
+                match notes::move_block_between_notes(&to, &from, from_line_idx, &block) {
+                    Ok(Some((left, landed))) => {
                         self.note_self_write(&to);
-                        match notes::insert_block_at_line(&from, from_line_idx, &block) {
-                            Ok(idx) => {
-                                self.note_self_write(&from);
-                                self.vault_history.push_undone(VaultOp::Transfer {
-                                    ms,
-                                    from,
-                                    to,
-                                    block,
-                                    from_line_idx: idx,
-                                    to_line_idx,
-                                });
-                            }
-                            Err(e) => {
-                                // Out of the target but not back in the
-                                // source: return it to the target rather
-                                // than losing text.
-                                eprintln!(
-                                    "kairn: undo could not restore into {}: {e}",
-                                    from.display()
-                                );
-                                let _ = notes::insert_block_at_line(&to, to_line_idx, &block);
-                            }
-                        }
+                        self.note_self_write(&from);
+                        self.vault_history.push_undone(VaultOp::Transfer {
+                            ms,
+                            from,
+                            to,
+                            block,
+                            from_line_idx: landed,
+                            to_line_idx: left,
+                        });
                     }
-                    Ok(None) => {
-                        eprintln!("kairn: undo skipped, the moved block changed on disk")
+                    Ok(None) => self.notify_save_error(
+                        format!(
+                            "Could not undo the move: the moved text in {} has changed since",
+                            note_name(&to)
+                        ),
+                        cx,
+                    ),
+                    Err(e) => {
+                        self.notify_save_error(
+                            format!("Could not undo the move: {e}. Undo again to retry"),
+                            cx,
+                        );
+                        // Back where it was: still the next thing to undo.
+                        self.vault_history.push_redone(VaultOp::Transfer {
+                            ms,
+                            from,
+                            to,
+                            block,
+                            from_line_idx,
+                            to_line_idx,
+                        });
                     }
-                    Err(e) => eprintln!("kairn: undo failed reading {}: {e}", to.display()),
                 }
             }
             VaultOp::Retime { ms, path, line_idx, before, after } => {
@@ -905,35 +921,41 @@ impl Workspace {
         let Some(op) = self.vault_history.pop_redo() else { return };
         match op {
             VaultOp::Transfer { ms, from, to, block, from_line_idx, to_line_idx } => {
-                match notes::remove_block_lines(&from, &block) {
-                    Ok(Some(idx)) => {
+                match notes::move_block_between_notes(&from, &to, to_line_idx, &block) {
+                    Ok(Some((left, landed))) => {
                         self.note_self_write(&from);
-                        match notes::insert_block_at_line(&to, to_line_idx, &block) {
-                            Ok(landed) => {
-                                self.note_self_write(&to);
-                                self.vault_history.push_redone(VaultOp::Transfer {
-                                    ms,
-                                    from,
-                                    to,
-                                    block,
-                                    from_line_idx: idx,
-                                    to_line_idx: landed,
-                                });
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "kairn: redo could not insert into {}: {e}",
-                                    to.display()
-                                );
-                                let _ =
-                                    notes::insert_block_at_line(&from, from_line_idx, &block);
-                            }
-                        }
+                        self.note_self_write(&to);
+                        self.vault_history.push_redone(VaultOp::Transfer {
+                            ms,
+                            from,
+                            to,
+                            block,
+                            from_line_idx: left,
+                            to_line_idx: landed,
+                        });
                     }
-                    Ok(None) => {
-                        eprintln!("kairn: redo skipped, the moved block changed on disk")
+                    Ok(None) => self.notify_save_error(
+                        format!(
+                            "Could not redo the move: the moved text in {} has changed since",
+                            note_name(&from)
+                        ),
+                        cx,
+                    ),
+                    Err(e) => {
+                        self.notify_save_error(
+                            format!("Could not redo the move: {e}. Redo again to retry"),
+                            cx,
+                        );
+                        // Back where it was: still the next thing to redo.
+                        self.vault_history.push_undone(VaultOp::Transfer {
+                            ms,
+                            from,
+                            to,
+                            block,
+                            from_line_idx,
+                            to_line_idx,
+                        });
                     }
-                    Err(e) => eprintln!("kairn: redo failed reading {}: {e}", from.display()),
                 }
             }
             VaultOp::Retime { ms, path, line_idx, before, after } => {
@@ -986,14 +1008,10 @@ impl Workspace {
     }
 
     /// Shared tail of a vault-level undo/redo: fold the disk changes back
-    /// into the open editor, then drop the merge-absorption record the
-    /// reconcile just pushed; the vault history owns that change, and a
-    /// buffer undo re-reverting the merge would strand the moved text.
+    /// into the open editor, which records no undo step for them, since the
+    /// vault history owns that change.
     fn finish_vault_op(&mut self, cx: &mut Context<Self>) {
         self.reload_notes(cx);
-        if let Some(editor) = &self.note_editor {
-            editor.update(cx, |ed, _| ed.drop_merge_undo());
-        }
         cx.notify();
     }
 
